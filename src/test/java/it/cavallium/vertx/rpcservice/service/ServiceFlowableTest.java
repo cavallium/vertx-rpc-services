@@ -1,7 +1,13 @@
 package it.cavallium.vertx.rpcservice.service;
 
+import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Single;
+import io.reactivex.rxjava3.subscribers.TestSubscriber;
+import io.vertx.core.DeploymentOptions;
+import io.vertx.core.Future;
 import io.vertx.core.Handler;
+import io.vertx.core.ThreadingModel;
+import io.vertx.core.VerticleBase;
 import io.vertx.core.VertxOptions;
 import io.vertx.core.eventbus.DeliveryContext;
 import io.vertx.core.eventbus.Message;
@@ -10,17 +16,26 @@ import io.vertx.core.spi.metrics.EventBusMetrics;
 import io.vertx.core.spi.metrics.VertxMetrics;
 import io.vertx.rxjava3.core.Vertx;
 import it.cavallium.vertx.rpcservice.RemoteServiceException;
+import it.cavallium.vertx.rpcservice.ServiceClass;
 import it.cavallium.vertx.rpcservice.ServiceClient;
+import it.cavallium.vertx.rpcservice.ServiceMethod;
 import it.cavallium.vertx.rpcservice.ServiceServer;
+import it.cavallium.vertx.rpcservice.ServiceTimeoutException;
+import it.cavallium.vertx.rpcservice.ServiceTimeoutException.Kind;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 public class ServiceFlowableTest {
 
@@ -236,6 +251,270 @@ public class ServiceFlowableTest {
 		}
 	}
 
+	@Test
+	@Timeout(10)
+	public void firstSignalTimeoutAllowsASlowFirstItem() {
+		try (var fixture = new RpcFixture()) {
+			fixture.client.timedRange(2, 400, 50)
+				.test()
+				.awaitDone(5, TimeUnit.SECONDS)
+				.assertValues(0, 1)
+				.assertNoErrors()
+				.assertComplete();
+		}
+	}
+
+	@Test
+	@Timeout(10)
+	public void firstSignalTimeoutFailsAndCleansUpTheStream() {
+		var metrics = new CountingEventBusMetrics();
+		try (var fixture = new RpcFixture(metrics)) {
+			var start = System.nanoTime();
+			var stream = fixture.client.timedRange(1, 10_000, 0).test();
+			assertStreamTimeout(stream, Kind.FIRST_SIGNAL);
+			assertElapsedAtLeast(start, 800L);
+			assertStreamCleanedUp(fixture.service::timedCancelled, metrics);
+		}
+	}
+
+	@Test
+	@Timeout(10)
+	public void idleTimeoutAllowsRegularItems() {
+		try (var fixture = new RpcFixture()) {
+			fixture.client.timedRange(5, 0, 100)
+				.test()
+				.awaitDone(5, TimeUnit.SECONDS)
+				.assertValues(0, 1, 2, 3, 4)
+				.assertNoErrors()
+				.assertComplete();
+		}
+	}
+
+	@Test
+	@Timeout(10)
+	public void idleTimeoutFailsAStalledStream() {
+		var metrics = new CountingEventBusMetrics();
+		try (var fixture = new RpcFixture(metrics)) {
+			var stream = fixture.client.timedStall(2).test();
+			assertStreamTimeout(stream, Kind.IDLE);
+			stream.assertValues(0, 1);
+			assertStreamCleanedUp(fixture.service::timedCancelled, metrics);
+		}
+	}
+
+	@Test
+	@Timeout(10)
+	public void timeWithoutDemandIsNotCounted() throws InterruptedException {
+		try (var fixture = new RpcFixture()) {
+			var stream = fixture.client.timedRange(3, 0, 0).test(0L);
+			Thread.sleep(900L);
+			stream.request(1L);
+			stream.awaitCount(1).assertValues(0);
+			Thread.sleep(700L);
+			stream.request(2L);
+			stream.awaitDone(5, TimeUnit.SECONDS)
+				.assertValues(0, 1, 2)
+				.assertNoErrors()
+				.assertComplete();
+		}
+	}
+
+	@Test
+	@Timeout(10)
+	public void timeSpentInOnNextIsNotCounted() {
+		try (var fixture = new RpcFixture()) {
+			fixture.client.timedRange(3, 0, 0)
+				.doOnNext(ignored -> Thread.sleep(400L))
+				.test()
+				.awaitDone(5, TimeUnit.SECONDS)
+				.assertValues(0, 1, 2)
+				.assertNoErrors()
+				.assertComplete();
+		}
+	}
+
+	@Test
+	@Timeout(10)
+	public void streamTimeoutFailsWithAndWithoutDemand() {
+		var metrics = new CountingEventBusMetrics();
+		try (var fixture = new RpcFixture(metrics)) {
+			var start = System.nanoTime();
+			var unbounded = fixture.client.timedForever(50).test();
+			assertStreamTimeout(unbounded, Kind.STREAM);
+			assertElapsedAtLeast(start, 300L);
+			assertStreamCleanedUp(fixture.service::timedCancelled, metrics);
+
+			start = System.nanoTime();
+			var withoutDemand = fixture.client.timedForever(50).test(0L);
+			assertStreamTimeout(withoutDemand, Kind.STREAM);
+			assertElapsedAtLeast(start, 300L);
+			withoutDemand.assertNoValues();
+			assertStreamCleanedUp(fixture.service::timedCancelled, metrics);
+		}
+	}
+
+	@Test
+	@Timeout(10)
+	public void serviceDetectedIdleTimeoutReachesTheClient() {
+		var metrics = new CountingEventBusMetrics();
+		var vertx = newVertx(metrics);
+		try {
+			var service = new SkewServiceImpl();
+			new ServiceServer<>(vertx, service, SkewServer.SkewService.class);
+			var client = new ServiceClient<>(vertx, SkewClient.SkewService.class).getInstance();
+
+			var stream = client.stall(2).test();
+			assertStreamTimeout(stream, Kind.IDLE);
+			stream.assertValues(0, 1)
+				.assertError(err -> ((ServiceTimeoutException) err).getFailureCode() == 504
+					&& err.getMessage().contains("detected by the service"));
+			waitUntil(service.cancelled::get);
+			waitUntil(() -> metrics.open("c.") == 0 && metrics.open("r.") == 0);
+		} finally {
+			vertx.close().blockingAwait();
+		}
+	}
+
+	@Test
+	@Timeout(10)
+	public void serviceDetectedStreamTimeoutReachesTheClient() {
+		var vertx = newVertx(null);
+		try {
+			var service = new SkewServiceImpl();
+			new ServiceServer<>(vertx, service, SkewServer.SkewService.class);
+			var client = new ServiceClient<>(vertx, SkewClient.SkewService.class).getInstance();
+
+			var stream = client.forever().test(0L);
+			assertStreamTimeout(stream, Kind.STREAM);
+			stream.assertError(err -> err.getMessage().contains("detected by the service"));
+			waitUntil(service.cancelled::get);
+		} finally {
+			vertx.close().blockingAwait();
+		}
+	}
+
+	@Test
+	@Timeout(10)
+	public void clientDetectedTimeoutsCancelTheServiceStream() {
+		var metrics = new CountingEventBusMetrics();
+		var vertx = newVertx(metrics);
+		try {
+			var service = new SkewServiceImpl();
+			new ServiceServer<>(vertx, service, SkewServer.SkewService.class);
+			var client = new ServiceClient<>(vertx, SkewClient.SkewService.class).getInstance();
+
+			assertClientDetectedTimeout(client.clientSilent().test(), Kind.FIRST_SIGNAL, service, metrics);
+			assertClientDetectedTimeout(client.clientStall(2).test(), Kind.IDLE, service, metrics);
+			assertClientDetectedTimeout(client.clientForever().test(0L), Kind.STREAM, service, metrics);
+		} finally {
+			vertx.close().blockingAwait();
+		}
+	}
+
+	@Test
+	@Timeout(10)
+	public void timeSuspendedInsideOnNextOnAVirtualThreadIsNotCounted() {
+		var rxVertx = newVertx(null);
+		try {
+			new ServiceServer<>(rxVertx, new SkewServiceImpl(), SkewServer.SkewService.class);
+			var client = new ServiceClient<>(rxVertx, SkewClient.SkewService.class).getInstance();
+			var stream = new TestSubscriber<Integer>();
+			rxVertx.deployVerticle(new VerticleBase() {
+				@Override
+				public Future<?> start() {
+					// await() suspends onNext and lets the context run other tasks, including the clock timer
+					client.clientPaced(2, 50).doOnNext(ignored -> vertx.timer(800L).await()).subscribe(stream);
+					return Future.succeededFuture();
+				}
+			}, new DeploymentOptions().setThreadingModel(ThreadingModel.VIRTUAL_THREAD)).blockingGet();
+			stream.awaitDone(5, TimeUnit.SECONDS)
+				.assertValues(0, 1)
+				.assertNoErrors()
+				.assertComplete();
+		} finally {
+			rxVertx.close().blockingAwait();
+		}
+	}
+
+	@Test
+	@Timeout(10)
+	public void timeoutWhileOpeningCancelsTheLateStream() {
+		var metrics = new CountingEventBusMetrics();
+		try (var fixture = new RpcFixture(metrics, true)) {
+			var start = System.nanoTime();
+			var stream = fixture.client.timedSlowOpen(700).test();
+			assertStreamTimeout(stream, Kind.FIRST_SIGNAL);
+			var elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+			Assertions.assertTrue(elapsedMillis < 700L, "Expected the client to time out before the stream opened, took "
+				+ elapsedMillis + " ms");
+			waitUntil(fixture.service::timedCancelled);
+			waitUntil(() -> metrics.open("r.") == 0 && metrics.open("c.") == 0);
+		}
+	}
+
+	@Test
+	@Timeout(10)
+	public void slowSynchronousSourceDoesNotDelayTheDemandAcknowledgement() {
+		try (var fixture = new RpcFixture(null, true)) {
+			fixture.client.slowSynchronousItem(1500)
+				.test()
+				.awaitDone(5, TimeUnit.SECONDS)
+				.assertValues(42)
+				.assertNoErrors()
+				.assertComplete();
+		}
+	}
+
+	@Test
+	@Timeout(10)
+	public void unaryTimeoutsAreUnchanged() {
+		try (var fixture = new RpcFixture()) {
+			var single = fixture.client.neverSingle().test();
+			var completable = fixture.client.neverCompletable().test();
+			single.awaitDone(5, TimeUnit.SECONDS).assertError(err -> err.getClass() == RemoteServiceException.class);
+			completable.awaitDone(5, TimeUnit.SECONDS).assertError(err -> err.getClass() == RemoteServiceException.class);
+		}
+	}
+
+	@Test
+	@Timeout(10)
+	public void flowableWithoutStreamTimeoutsNeverTimesOut() throws InterruptedException {
+		try (var fixture = new RpcFixture()) {
+			var never = fixture.client.calculateNeverFlowable().test(0L);
+			waitUntil(fixture.service::neverFlowableSubscribed);
+			never.request(1L);
+			waitUntil(() -> fixture.service.neverFlowableRequests() == 1L);
+			Thread.sleep(400L);
+			never.assertNoErrors().assertNotComplete();
+		}
+	}
+
+	private static void assertStreamTimeout(TestSubscriber<?> subscriber, Kind kind) {
+		subscriber.awaitDone(5, TimeUnit.SECONDS)
+			.assertError(err -> err instanceof ServiceTimeoutException timeout && timeout.getKind() == kind);
+	}
+
+	private static void assertClientDetectedTimeout(TestSubscriber<?> subscriber,
+		Kind kind,
+		SkewServiceImpl service,
+		CountingEventBusMetrics metrics) {
+		assertStreamTimeout(subscriber, kind);
+		subscriber.assertError(err -> !err.getMessage().contains("detected by the service"));
+		assertStreamCleanedUp(service.cancelled::get, metrics);
+	}
+
+	private static void assertElapsedAtLeast(long startNanos, long millis) {
+		var elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+		Assertions.assertTrue(elapsedMillis >= millis, "Timed out after " + elapsedMillis + " ms, expected " + millis);
+	}
+
+	private static void assertStreamCleanedUp(BooleanSupplier upstreamCancelled, CountingEventBusMetrics metrics) {
+		waitUntil(upstreamCancelled);
+		waitUntil(() -> metrics.open("r.") == 0 && metrics.open("c.") == 0);
+		Assertions.assertEquals(0, metrics.streamResponseDiscards(),
+			"No stream message may reach an unregistered response consumer");
+	}
+
 	private static void waitUntil(BooleanSupplier condition) {
 		var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
 		while (System.nanoTime() < deadline) {
@@ -284,10 +563,17 @@ public class ServiceFlowableTest {
 
 		private final AtomicInteger streamResponseDeliveries = new AtomicInteger();
 		private final AtomicInteger streamResponseDiscards = new AtomicInteger();
+		private final Set<String> registeredAddresses = ConcurrentHashMap.newKeySet();
 
 		@Override
 		public String handlerRegistered(String address) {
+			registeredAddresses.add(address);
 			return address;
+		}
+
+		@Override
+		public void handlerUnregistered(String address) {
+			registeredAddresses.remove(address);
 		}
 
 		@Override
@@ -312,8 +598,127 @@ public class ServiceFlowableTest {
 			return streamResponseDeliveries() + streamResponseDiscards();
 		}
 
+		private long open(String prefix) {
+			return registeredAddresses.stream().filter(address -> address.startsWith(prefix)).count();
+		}
+
 		private static boolean isStreamResponse(String address) {
 			return address != null && address.startsWith("r.");
+		}
+	}
+
+	private static Vertx newVertx(CountingEventBusMetrics eventBusMetrics) {
+		return eventBusMetrics == null
+			? Vertx.vertx()
+			: Vertx.newInstance(io.vertx.core.Vertx.builder()
+				.with(new VertxOptions().setMetricsOptions(
+					new MetricsOptions().setEnabled(true)))
+				.withMetrics(options -> new VertxMetrics() {
+					@Override
+					public EventBusMetrics<?> createEventBusMetrics() {
+						return eventBusMetrics;
+					}
+
+					@Override
+					public boolean isMetricsEnabled() {
+						return true;
+					}
+				})
+				.build());
+	}
+
+	/**
+	 * Holds the service's copy of {@code SkewService}, which has the same address as {@link SkewClient.SkewService}:
+	 * stream timeouts declared by one copy are missing from the other, so only one side enforces them.
+	 */
+	public static final class SkewServer {
+
+		@ServiceClass
+		public interface SkewService {
+
+			@ServiceMethod(idleTimeoutMillis = 300)
+			Flowable<Integer> stall(int count);
+
+			@ServiceMethod(streamTimeoutMillis = 300)
+			Flowable<Integer> forever();
+
+			@ServiceMethod
+			Flowable<Integer> clientSilent();
+
+			@ServiceMethod
+			Flowable<Integer> clientStall(int count);
+
+			@ServiceMethod
+			Flowable<Integer> clientForever();
+
+			@ServiceMethod
+			Flowable<Integer> clientPaced(int count, int gapMillis);
+		}
+	}
+
+	public static final class SkewClient {
+
+		@ServiceClass
+		public interface SkewService {
+
+			@ServiceMethod
+			Flowable<Integer> stall(int count);
+
+			@ServiceMethod
+			Flowable<Integer> forever();
+
+			@ServiceMethod(firstSignalTimeoutMillis = 300)
+			Flowable<Integer> clientSilent();
+
+			@ServiceMethod(idleTimeoutMillis = 300)
+			Flowable<Integer> clientStall(int count);
+
+			@ServiceMethod(streamTimeoutMillis = 300)
+			Flowable<Integer> clientForever();
+
+			@ServiceMethod(idleTimeoutMillis = 300)
+			Flowable<Integer> clientPaced(int count, int gapMillis);
+		}
+	}
+
+	private static final class SkewServiceImpl implements SkewServer.SkewService {
+
+		private final AtomicBoolean cancelled = new AtomicBoolean();
+
+		@Override
+		public Flowable<Integer> stall(int count) {
+			return tracked(Flowable.range(0, count).concatWith(Flowable.never()));
+		}
+
+		@Override
+		public Flowable<Integer> forever() {
+			return tracked(Flowable.never());
+		}
+
+		@Override
+		public Flowable<Integer> clientSilent() {
+			return forever();
+		}
+
+		@Override
+		public Flowable<Integer> clientStall(int count) {
+			return stall(count);
+		}
+
+		@Override
+		public Flowable<Integer> clientForever() {
+			return forever();
+		}
+
+		@Override
+		public Flowable<Integer> clientPaced(int count, int gapMillis) {
+			return Flowable.range(0, count)
+				.concatMap(i -> Flowable.just(i).delay(gapMillis, TimeUnit.MILLISECONDS));
+		}
+
+		private Flowable<Integer> tracked(Flowable<Integer> source) {
+			cancelled.set(false);
+			return source.doOnCancel(() -> cancelled.set(true));
 		}
 	}
 
@@ -330,25 +735,27 @@ public class ServiceFlowableTest {
 		}
 
 		private RpcFixture(CountingEventBusMetrics eventBusMetrics) {
-			this.vertx = eventBusMetrics == null
-				? Vertx.vertx()
-				: Vertx.newInstance(io.vertx.core.Vertx.builder()
-					.with(new VertxOptions().setMetricsOptions(
-						new MetricsOptions().setEnabled(true)))
-					.withMetrics(options -> new VertxMetrics() {
-						@Override
-						public EventBusMetrics<?> createEventBusMetrics() {
-							return eventBusMetrics;
-						}
+			this(eventBusMetrics, false);
+		}
 
-						@Override
-						public boolean isMetricsEnabled() {
-							return true;
-						}
-					})
-					.build());
-			this.service = new MathServiceImpl();
-			this.server = new ServiceServer<>(vertx, service, MathService.class);
+		private RpcFixture(CountingEventBusMetrics eventBusMetrics, boolean workerServer) {
+			var rxVertx = newVertx(eventBusMetrics);
+			var service = new MathServiceImpl();
+			this.vertx = rxVertx;
+			this.service = service;
+			if (workerServer) {
+				var server = new AtomicReference<ServiceServer<MathService>>();
+				rxVertx.deployVerticle(new VerticleBase() {
+					@Override
+					public Future<?> start() {
+						server.set(new ServiceServer<>(rxVertx, service, MathService.class));
+						return Future.succeededFuture();
+					}
+				}, new DeploymentOptions().setThreadingModel(ThreadingModel.WORKER)).blockingGet();
+				this.server = server.get();
+			} else {
+				this.server = new ServiceServer<>(vertx, service, MathService.class);
+			}
 			this.client = new ServiceClient<>(vertx, MathService.class).getInstance();
 		}
 

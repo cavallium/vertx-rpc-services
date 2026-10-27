@@ -116,12 +116,47 @@ That’s it. The library registers compact message codecs, converts payloads to 
 
 - `@ServiceClass` on the interface type
 - `@ServiceMethod` on each RPC method
-  - Optional parameter `timeout` (seconds) controls Event Bus send timeout per method (default: 30s)
+  - Optional parameter `timeout` (seconds, at least 1, default 30; client and server reject smaller values): for `Single`, `Maybe` and `Completable` the maximum time to the result; for `Flowable` the maximum time of each stream protocol exchange (see [Timeouts](#timeouts))
+  - Optional `Flowable`-only parameters `firstSignalTimeoutMillis`, `idleTimeoutMillis` and `streamTimeoutMillis` (see [Timeouts](#timeouts))
 - Supported return types:
   - `Single<T>`: exactly one value
   - `Maybe<T>`: zero or one value
   - `Completable`: no value, success/failure only
   - `Flowable<T>`: zero or more values with client-driven backpressure, cancellation, completion and error propagation
+
+## Timeouts
+
+`timeout` bounds a unary call from subscription to result. For a `Flowable` it only bounds each exchange of the
+stream protocol (opening the stream, every demand or cancellation message), so by default a stream can run and stay
+silent forever. Three `Flowable`-only members of `@ServiceMethod` bound the stream itself (milliseconds, `0` disables):
+
+- `firstSignalTimeoutMillis`: maximum wait for the first `onNext`, `onComplete` or `onError` while items are
+  requested; `0` uses `idleTimeoutMillis`
+- `idleTimeoutMillis`: maximum time between two signals while items are requested
+- `streamTimeoutMillis`: maximum time from subscription to completion or error, regardless of demand
+
+```java
+@ServiceMethod(firstSignalTimeoutMillis = 5_000, idleTimeoutMillis = 1_000, streamTimeoutMillis = 60_000)
+Flowable<Price> prices(String symbol);
+```
+
+- Time during which the subscriber requested nothing (backpressure) is never counted by the first-signal and idle
+  timeouts. While paused this way the clock still wakes up once per limit to recheck, which is cheap; limits of a
+  second or more are recommended.
+- On the client, the first-signal and idle timeouts never count the time the subscriber spends inside `onNext`, and
+  no timeout fires while `onNext` is running, also when it suspends a virtual thread (for example with
+  `Future.await()`); `streamTimeoutMillis` counts that time like any other, but fires only once `onNext` returns.
+  The service measures how long its source stays silent while the client's demand is outstanding, regardless of how
+  fast the subscriber consumes.
+- Exceeding a timeout fails the subscriber with `ServiceTimeoutException` (failure code `504`, `getKind()` is
+  `FIRST_SIGNAL`, `IDLE` or `STREAM`) and cancels the remote stream.
+- Client and service both enforce the timeouts, each reading the annotation of its own copy of the interface, so a
+  stalled stream is also released on the service side.
+- A client that disappears after receiving everything it requested is only reclaimed by `streamTimeoutMillis`, since
+  the other two timeouts do not run without demand.
+- The service batches the items that a source emits synchronously inside a single `request(n)`: after the first
+  one it sends them every 128 items and when that call returns. A slow synchronous producer can therefore look
+  silent to the client; make slow sources asynchronous, or size the timeouts accordingly.
 
 ## Configuration and Environment
 

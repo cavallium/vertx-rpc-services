@@ -14,6 +14,11 @@ public class RemoteServiceException extends RuntimeException {
 		this.failureCode = failureCode;
 	}
 
+	protected RemoteServiceException(int failureCode, String message) {
+		super(message);
+		this.failureCode = failureCode;
+	}
+
 	public RemoteServiceException(ReplyException replyException) {
 		super(replyException.getMessage(), replyException);
 		this.failureCode = replyException.failureCode();

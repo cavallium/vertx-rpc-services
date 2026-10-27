@@ -15,6 +15,7 @@ import it.cavallium.vertx.rpcservice.ServiceMethodRequest.ServiceMethodRequestMe
 import it.cavallium.vertx.rpcservice.ServiceMethodReturnValue.ServiceMethodReturnValueMessageCodec;
 import it.cavallium.vertx.rpcservice.ServiceStreamControl.ServiceStreamControlMessageCodec;
 import it.cavallium.vertx.rpcservice.ServiceStreamMessage.ServiceStreamMessageMessageCodec;
+import it.cavallium.vertx.rpcservice.ServiceTimeoutException.Kind;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.ParameterizedType;
@@ -22,6 +23,7 @@ import java.lang.reflect.Proxy;
 import java.lang.reflect.Type;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -32,6 +34,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.reactivestreams.Subscriber;
 import org.reactivestreams.Subscription;
 
@@ -51,7 +54,8 @@ public class ServiceClient<T> {
 		SINGLE
 	}
 
-	private record MethodData(String address, Type returnType, ReturnArity arity, int timeout) {}
+	private record MethodData(String address, Type returnType, ReturnArity arity, int timeout,
+		@Nullable StreamTimeouts streamTimeouts) {}
 
 	public ServiceClient(Vertx vertx, Class<T> serviceClass) {
 		this(vertx, serviceClass, false);
@@ -86,8 +90,10 @@ public class ServiceClient<T> {
 				var annotation = method.getAnnotation(ServiceMethod.class);
 				String address = ServiceUtils.getMethodEventBusAddress(serviceClass, method);
 				final ReturnArity arity = getReturnArity(serviceClass, method);
+				var timeout = ServiceUtils.getMethodTimeoutSeconds(method);
+				var streamTimeouts = StreamTimeouts.of(method, annotation, arity);
 				if (arity == ReturnArity.COMPLETABLE) {
-					return new MethodData(address, null, ReturnArity.COMPLETABLE, annotation.timeout());
+					return new MethodData(address, null, ReturnArity.COMPLETABLE, timeout, null);
 				} else {
 					Type returnType = method.getGenericReturnType();
 					if (returnType instanceof ParameterizedType parameterizedType) {
@@ -98,7 +104,7 @@ public class ServiceClient<T> {
 									+ "\", it should be Single<?>, Maybe<?>, or Flowable<?> with a single type parameter");
 						}
 						var returnTypeInner = typeArguments[0];
-						return new MethodData(address, returnTypeInner, arity, annotation.timeout());
+						return new MethodData(address, returnTypeInner, arity, timeout, streamTimeouts);
 					} else {
 						throw new UnsupportedOperationException(
 							"Method return type is not valid for service \"" + serviceClass + "\", method \"" + method
@@ -136,21 +142,6 @@ public class ServiceClient<T> {
 
 	private static <U> Single<U> mapReplyExceptionSingle(Throwable err) {
 		return Single.error(mapReplyException(err));
-	}
-
-	private static long addCap(long a, long b) {
-		var result = a + b;
-		return result < 0L ? Long.MAX_VALUE : result;
-	}
-
-	private static void addRequested(AtomicLong requested, long n) {
-		while (true) {
-			var current = requested.get();
-			var next = addCap(current, n);
-			if (requested.compareAndSet(current, next)) {
-				return;
-			}
-		}
 	}
 
 	private class DynamicInvocationHandler implements InvocationHandler {
@@ -199,7 +190,7 @@ public class ServiceClient<T> {
 
 			return switch (methodData.arity) {
 				case COMPLETABLE -> errorMappedSingle.ignoreElement();
-				case FLOWABLE -> new RemoteFlowable<>(address, request, deliveryOptions, returnType);
+				case FLOWABLE -> new RemoteFlowable<>(address, request, deliveryOptions, returnType, methodData.streamTimeouts());
 				case MAYBE -> errorMappedSingle.mapOptional(msg -> {
 					var value = msg.body().value();
 					return Optional.ofNullable(ServiceUtils.castToType(true, returnType, value));
@@ -218,17 +209,29 @@ public class ServiceClient<T> {
 		private final ServiceMethodRequest request;
 		private final DeliveryOptions deliveryOptions;
 		private final Type itemType;
+		private final @Nullable StreamTimeouts streamTimeouts;
 
-		private RemoteFlowable(String address, ServiceMethodRequest request, DeliveryOptions deliveryOptions, Type itemType) {
+		private RemoteFlowable(String address,
+			ServiceMethodRequest request,
+			DeliveryOptions deliveryOptions,
+			Type itemType,
+			@Nullable StreamTimeouts streamTimeouts) {
 			this.address = address;
 			this.request = request;
 			this.deliveryOptions = deliveryOptions;
 			this.itemType = itemType;
+			this.streamTimeouts = streamTimeouts;
 		}
 
 		@Override
 		protected void subscribeActual(Subscriber<? super R> subscriber) {
-			var subscription = new RemoteFlowableSubscription<>(subscriber, address, request, deliveryOptions, itemType);
+			var subscription = new RemoteFlowableSubscription<>(subscriber,
+				address,
+				request,
+				deliveryOptions,
+				itemType,
+				streamTimeouts
+			);
 			subscriber.onSubscribe(subscription);
 			subscription.open();
 		}
@@ -241,6 +244,8 @@ public class ServiceClient<T> {
 		private final ServiceMethodRequest request;
 		private final DeliveryOptions deliveryOptions;
 		private final Type itemType;
+		private final @Nullable StreamTimeouts streamTimeouts;
+		private final StreamTimeouts.@Nullable Clock clock;
 		private final String responseAddress;
 		private final AtomicLong requested;
 		private final AtomicLong remoteOutstanding;
@@ -257,12 +262,14 @@ public class ServiceClient<T> {
 			String address,
 			ServiceMethodRequest request,
 			DeliveryOptions deliveryOptions,
-			Type itemType) {
+			Type itemType,
+			@Nullable StreamTimeouts streamTimeouts) {
 			this.downstream = downstream;
 			this.address = address;
 			this.request = request;
 			this.deliveryOptions = deliveryOptions;
 			this.itemType = itemType;
+			this.streamTimeouts = streamTimeouts;
 			this.responseAddress = ServiceUtils.newStreamAddress("r.");
 			this.requested = new AtomicLong();
 			this.remoteOutstanding = new AtomicLong();
@@ -273,6 +280,9 @@ public class ServiceClient<T> {
 			this.cancelSent = new AtomicBoolean();
 			this.responseAddressSent = new AtomicBoolean();
 			this.controlAddress = new AtomicReference<>();
+			this.clock = streamTimeouts == null
+				? null
+				: new StreamTimeouts.Clock(vertx, streamTimeouts, () -> requested.get(), this::onTimeout);
 		}
 
 		@Override
@@ -281,7 +291,7 @@ public class ServiceClient<T> {
 				terminateWithError(new IllegalArgumentException("Flowable request amount must be positive"), true);
 				return;
 			}
-			addRequested(requested, n);
+			StreamTimeouts.Clock.addDemand(requested, n, clock);
 			drainRemoteDemand();
 		}
 
@@ -289,6 +299,7 @@ public class ServiceClient<T> {
 		public void cancel() {
 			if (cancelled.compareAndSet(false, true)) {
 				terminated.set(true);
+				stopClock();
 				settleCancellation();
 			}
 		}
@@ -297,12 +308,28 @@ public class ServiceClient<T> {
 			if (!opening.compareAndSet(false, true) || cancelled.get()) {
 				return;
 			}
+			// The response consumer and the clock timer must share a context, so that a timeout is serialized with
+			// the onNext calls and the time spent inside them is not counted
+			if (Vertx.currentContext() != null) {
+				openOnContext();
+			} else {
+				vertx.getOrCreateContext().runOnContext(ignored -> openOnContext());
+			}
+		}
+
+		private void openOnContext() {
+			if (cancelled.get() || terminated.get()) {
+				return;
+			}
 			var consumerOptions = new MessageConsumerOptions()
 				.setAddress(responseAddress)
 				.setLocalOnly(localOnly);
 			responseConsumer = vertx.eventBus().consumer(consumerOptions, this::handleStreamMessage);
 			responseConsumer.completion()
 				.subscribe(this::openRemoteStream, err -> terminateWithError(err, false));
+			if (clock != null) {
+				clock.start();
+			}
 		}
 
 		private void openRemoteStream() {
@@ -329,7 +356,6 @@ public class ServiceClient<T> {
 						return;
 					}
 					drainRemoteDemand();
-					sendRegistrationIfNeeded();
 				}, err -> terminateWithError(err, false));
 		}
 
@@ -341,8 +367,14 @@ public class ServiceClient<T> {
 			var body = message.body();
 			switch (body.kind()) {
 				case NEXT -> {
+					if (clock != null) {
+						clock.delivering();
+					}
 					if (!handleNextValue(body.value())) {
 						return;
+					}
+					if (clock != null) {
+						clock.signal();
 					}
 					drainRemoteDemand();
 				}
@@ -351,25 +383,58 @@ public class ServiceClient<T> {
 						terminateWithError(new IllegalStateException("Remote Flowable batch payload is invalid"), true);
 						return;
 					}
+					if (clock != null) {
+						clock.delivering();
+					}
 					for (var value : values) {
 						if (!handleNextValue(value)) {
 							return;
 						}
 					}
+					if (clock != null) {
+						clock.signal();
+					}
 					drainRemoteDemand();
 				}
 				case COMPLETE -> {
 					if (terminated.compareAndSet(false, true)) {
+						stopClock();
 						unregisterResponseConsumer();
 						if (!cancelled.get()) {
 							downstream.onComplete();
 						}
 					}
 				}
-				case ERROR -> terminateWithError(
-					new RemoteServiceException(body.failureCode(), body.errorMessage(), body.errorMessage()),
-					false
-				);
+				case ERROR -> terminateWithError(remoteError(body), false);
+			}
+		}
+
+		private RemoteServiceException remoteError(ServiceStreamMessage<?> body) {
+			if (body.failureCode() == ServiceTimeoutException.FAILURE_CODE) {
+				for (var kind : Kind.values()) {
+					if (kind.name().equals(body.errorMessage())) {
+						return timeoutError(kind, true);
+					}
+				}
+			}
+			return new RemoteServiceException(body.failureCode(), body.errorMessage(), body.errorMessage());
+		}
+
+		private ServiceTimeoutException timeoutError(Kind kind, boolean detectedByService) {
+			var message = "Remote Flowable " + address + " exceeded its "
+				+ kind.name().toLowerCase(Locale.ROOT).replace('_', '-') + " timeout";
+			return new ServiceTimeoutException(kind, detectedByService
+				? message + " (detected by the service)"
+				: message + " of " + streamTimeouts.millis(kind) + " ms");
+		}
+
+		private void onTimeout(Kind kind) {
+			terminateWithError(timeoutError(kind, false), true);
+		}
+
+		private void stopClock() {
+			if (clock != null) {
+				clock.stop();
 			}
 		}
 
@@ -449,6 +514,9 @@ public class ServiceClient<T> {
 				var requestedNow = requested.get();
 				var demand = requestedNow == Long.MAX_VALUE ? Long.MAX_VALUE : requestedNow - outstanding;
 				if (demand <= 0L) {
+					// Registering inside the serialized drain orders it before any later demand message, which
+					// carries no response address and would be rejected by the service if it arrived first
+					sendRegistrationIfNeeded();
 					missed = drainWip.addAndGet(-missed);
 					continue;
 				}
@@ -503,6 +571,7 @@ public class ServiceClient<T> {
 
 		private void terminateWithError(Throwable err, boolean cancelRemote) {
 			if (terminated.compareAndSet(false, true)) {
+				stopClock();
 				var signalDownstream = !cancelled.get();
 				if (cancelRemote) {
 					cancelled.set(true);

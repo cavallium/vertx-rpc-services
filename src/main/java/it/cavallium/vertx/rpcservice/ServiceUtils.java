@@ -29,6 +29,14 @@ class ServiceUtils {
 		return prefix + method.getName();
 	}
 
+	static int getMethodTimeoutSeconds(Method method) {
+		var timeout = method.getAnnotation(ServiceMethod.class).timeout();
+		if (timeout < 1) {
+			throw new IllegalArgumentException("Timeout of method \"" + method + "\" must be at least 1 second");
+		}
+		return timeout;
+	}
+
 	static String getMethodEventBusAddressPrefix(Class<?> serviceClass) {
 		return "t_service_" + serviceClass.getSimpleName() + "#";
 	}

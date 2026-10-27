@@ -31,10 +31,12 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import it.cavallium.vertx.rpcservice.ServiceMethodReturnValue.ServiceMethodReturnValueMessageCodec;
 import it.cavallium.vertx.rpcservice.ServiceMethodRequest.ServiceMethodRequestMessageCodec;
 import it.cavallium.vertx.rpcservice.ServiceStreamControl.ServiceStreamControlMessageCodec;
 import it.cavallium.vertx.rpcservice.ServiceStreamMessage.ServiceStreamMessageMessageCodec;
+import it.cavallium.vertx.rpcservice.ServiceTimeoutException.Kind;
 import org.reactivestreams.Subscriber;
 import org.reactivestreams.Subscription;
 
@@ -101,13 +103,15 @@ public class ServiceServer<T> implements RxCloseable {
 			throw new RuntimeException(e);
 		}
 		var arity = getReturnArity(serviceClass, declaredMethod);
-		var registrationTimeoutMs = Math.max(1L, declaredMethod.getAnnotation(ServiceMethod.class).timeout()) * 1000L;
+		var streamTimeouts = StreamTimeouts.of(declaredMethod, declaredMethod.getAnnotation(ServiceMethod.class), arity);
+		var registrationTimeoutMs = ServiceUtils.getMethodTimeoutSeconds(declaredMethod) * 1000L;
 		return msg -> {
 			try {
 				var req = msg.body();
 
 				if (req.arguments() == null && paramsCount > 0) {
 					msg.fail(500, "Arguments array is null, expected " + paramsCount + " arguments");
+					return;
 				}
 
 				if (req.arguments() != null) {
@@ -125,7 +129,8 @@ public class ServiceServer<T> implements RxCloseable {
 					case FLOWABLE -> openFlowableStream(
 						msg,
 						(Flowable<?>) mh.invokeWithArguments(req.arguments()),
-						registrationTimeoutMs
+						registrationTimeoutMs,
+						streamTimeouts
 					);
 					case MAYBE -> ((Maybe<?>) mh.invokeWithArguments(req.arguments()))
 						.subscribe(getReplyHandler(msg), getErrorHandler(msg), getEmptyReplyHandler(msg));
@@ -140,9 +145,10 @@ public class ServiceServer<T> implements RxCloseable {
 
 	private void openFlowableStream(Message<ServiceMethodRequest> msg,
 		Flowable<?> source,
-		long registrationTimeoutMs) {
+		long registrationTimeoutMs,
+		@Nullable StreamTimeouts streamTimeouts) {
 		var controlAddress = ServiceUtils.newStreamAddress("c.");
-		var state = new ServerStreamState(controlAddress, registrationTimeoutMs);
+		var state = new ServerStreamState(controlAddress, registrationTimeoutMs, streamTimeouts);
 		activeStreams.add(state);
 		state.open(source, msg);
 	}
@@ -173,26 +179,12 @@ public class ServiceServer<T> implements RxCloseable {
 				.flatMapCompletable(MessageConsumer::unregister));
 	}
 
-	private static void addRequested(AtomicLong requested, long n) {
-		while (true) {
-			var current = requested.get();
-			var next = addCap(current, n);
-			if (requested.compareAndSet(current, next)) {
-				return;
-			}
-		}
-	}
-
-	private static long addCap(long a, long b) {
-		var result = a + b;
-		return result < 0L ? Long.MAX_VALUE : result;
-	}
-
 	private final class ServerStreamState implements Subscriber<Object> {
 
 		private final String controlAddress;
 		private final DeliveryOptions streamDeliveryOptions;
 		private final long registrationTimeoutMs;
+		private final StreamTimeouts.@Nullable Clock clock;
 		private final AtomicReference<Subscription> upstream;
 		private final AtomicLong requested;
 		private final AtomicLong pendingRequested;
@@ -206,10 +198,12 @@ public class ServiceServer<T> implements RxCloseable {
 		private boolean terminal;
 		private boolean batchingRequestFirstItemSent;
 		private int batchingRequestDepth;
-		private long registrationTimerId;
-		private long terminalCloseTimerId;
+		private volatile long registrationTimerId;
+		private volatile long terminalCloseTimerId;
 
-		private ServerStreamState(String controlAddress, long registrationTimeoutMs) {
+		private ServerStreamState(String controlAddress,
+			long registrationTimeoutMs,
+			@Nullable StreamTimeouts streamTimeouts) {
 			this.controlAddress = controlAddress;
 			this.streamDeliveryOptions = new DeliveryOptions().setLocalOnly(localOnly);
 			this.registrationTimeoutMs = registrationTimeoutMs;
@@ -220,6 +214,9 @@ public class ServiceServer<T> implements RxCloseable {
 			this.terminalLock = new Object();
 			this.registrationTimerId = -1L;
 			this.terminalCloseTimerId = -1L;
+			this.clock = streamTimeouts == null
+				? null
+				: new StreamTimeouts.Clock(vertx, streamTimeouts, () -> requested.get(), this::onStreamTimeout);
 		}
 
 		private void open(Flowable<?> source, Message<ServiceMethodRequest> initialMessage) {
@@ -237,6 +234,9 @@ public class ServiceServer<T> implements RxCloseable {
 				try {
 					startRegistrationTimeout();
 					source.subscribe(this);
+					if (clock != null) {
+						clock.start();
+					}
 					initialMessage.reply(new ServiceMethodReturnValue<>(controlAddress));
 				} catch (Throwable err) {
 					close();
@@ -287,10 +287,17 @@ public class ServiceServer<T> implements RxCloseable {
 				failStream(err);
 				return;
 			}
-			if (terminalToSend == null && control.request() > 0L && !isTerminal()) {
-				requestUpstream(control.request());
-			}
+			// Acknowledge before requesting: a synchronous source runs inside requestUpstream(), and its emissions
+			// must not delay the acknowledgement past the client's send timeout
+			var demand = terminalToSend == null && !isTerminal() ? control.request() : 0L;
 			msg.reply(Boolean.TRUE);
+			if (demand > 0L) {
+				try {
+					requestUpstream(demand);
+				} catch (Throwable err) {
+					failStream(err);
+				}
+			}
 			if (terminalToSend != null) {
 				sendTerminalAndClose(terminalAddress, terminalToSend);
 			}
@@ -321,13 +328,13 @@ public class ServiceServer<T> implements RxCloseable {
 		}
 
 		private void requestUpstream(long n) {
-			addRequested(requested, n);
+			StreamTimeouts.Clock.addDemand(requested, n, clock);
 			var subscription = upstream.get();
 			if (subscription != null) {
 				requestFromSubscription(subscription, n);
 				return;
 			}
-			addRequested(pendingRequested, n);
+			StreamTimeouts.Clock.addDemand(pendingRequested, n, null);
 			subscription = upstream.get();
 			if (subscription != null) {
 				var pending = pendingRequested.getAndSet(0L);
@@ -355,6 +362,9 @@ public class ServiceServer<T> implements RxCloseable {
 
 		@Override
 		public void onNext(Object item) {
+			if (clock != null) {
+				clock.signal();
+			}
 			Throwable failure = null;
 			synchronized (terminalLock) {
 				if (closed.get() || terminal) {
@@ -432,12 +442,14 @@ public class ServiceServer<T> implements RxCloseable {
 				terminal = true;
 				if (responseAddress == null) {
 					pendingTerminal = terminalMessage;
-					return;
+					scheduleClose = false;
+				} else {
+					flushPendingItemsLocked();
+					sendStreamMessageLocked(responseAddress, terminalMessage);
+					scheduleClose = true;
 				}
-				flushPendingItemsLocked();
-				sendStreamMessageLocked(responseAddress, terminalMessage);
-				scheduleClose = true;
 			}
+			stopClock();
 			if (scheduleClose) {
 				scheduleTerminalClose();
 			}
@@ -511,19 +523,30 @@ public class ServiceServer<T> implements RxCloseable {
 			return batchingRequestDepth > 0 && batchingRequestThread == Thread.currentThread();
 		}
 
+		private void onStreamTimeout(Kind kind) {
+			failStream(ServiceStreamMessage.error(ServiceTimeoutException.FAILURE_CODE, kind.name()));
+		}
+
 		private void failStream(Throwable err) {
+			failStream(ServiceStreamMessage.error(500, formatError(err)));
+		}
+
+		private void failStream(ServiceStreamMessage<?> errorMessage) {
 			var subscription = upstream.get();
 			if (subscription != null) {
 				subscription.cancel();
 			}
-			sendOrStoreTerminal(ServiceStreamMessage.error(500, formatError(err)));
+			sendOrStoreTerminal(errorMessage);
+		}
+
+		private void stopClock() {
+			if (clock != null) {
+				clock.stop();
+			}
 		}
 
 		private void startRegistrationTimeout() {
-			if (registrationTimeoutMs <= 0L) {
-				return;
-			}
-			registrationTimerId = vertx.setTimer(registrationTimeoutMs, ignored -> {
+			var timerId = vertx.setTimer(registrationTimeoutMs, ignored -> {
 				synchronized (terminalLock) {
 					if (responseAddress != null || closed.get()) {
 						return;
@@ -531,6 +554,11 @@ public class ServiceServer<T> implements RxCloseable {
 				}
 				close();
 			});
+			registrationTimerId = timerId;
+			// Pairs with closeState(), which sets closed before reading the timer id
+			if (closed.get()) {
+				vertx.cancelTimer(timerId);
+			}
 		}
 
 		private void clearRegistrationTimeout() {
@@ -545,7 +573,12 @@ public class ServiceServer<T> implements RxCloseable {
 			if (terminalCloseTimerId != -1L || closed.get()) {
 				return;
 			}
-			terminalCloseTimerId = vertx.setTimer(1000L, ignored -> close());
+			var timerId = vertx.setTimer(1000L, ignored -> close());
+			terminalCloseTimerId = timerId;
+			// Pairs with closeState(), which sets closed before reading the timer id
+			if (closed.get()) {
+				vertx.cancelTimer(timerId);
+			}
 		}
 
 		private void clearTerminalCloseTimeout() {
@@ -589,6 +622,7 @@ public class ServiceServer<T> implements RxCloseable {
 			if (!closed.compareAndSet(false, true)) {
 				return null;
 			}
+			stopClock();
 			clearRegistrationTimeout();
 			clearTerminalCloseTimeout();
 			synchronized (terminalLock) {

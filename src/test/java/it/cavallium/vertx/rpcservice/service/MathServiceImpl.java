@@ -7,6 +7,7 @@ import io.reactivex.rxjava3.core.Single;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 class MathServiceImpl implements MathService {
@@ -19,6 +20,7 @@ class MathServiceImpl implements MathService {
 	private final AtomicBoolean neverFlowableSubscribed = new AtomicBoolean();
 	private final AtomicLong neverFlowableRequests = new AtomicLong();
 	private final AtomicBoolean neverFlowableCancelled = new AtomicBoolean();
+	private final AtomicBoolean timedCancelled = new AtomicBoolean();
 
 	@Override
 	public Single<Boolean> calculateNot(boolean a) {
@@ -138,6 +140,54 @@ class MathServiceImpl implements MathService {
 		return Flowable.just(input);
 	}
 
+	@Override
+	public Flowable<Integer> timedRange(int count, int firstDelayMillis, int gapMillis) {
+		timedCancelled.set(false);
+		// delay() starts counting only when the item is requested
+		return Flowable.range(0, count)
+			.concatMap(i -> Flowable.just(i).delay(i == 0 ? firstDelayMillis : gapMillis, TimeUnit.MILLISECONDS))
+			.doOnCancel(() -> timedCancelled.set(true));
+	}
+
+	@Override
+	public Flowable<Integer> timedStall(int count) {
+		timedCancelled.set(false);
+		return Flowable.range(0, count)
+			.concatWith(Flowable.never())
+			.doOnCancel(() -> timedCancelled.set(true));
+	}
+
+	@Override
+	public Flowable<Integer> timedForever(int gapMillis) {
+		return timedRange(Integer.MAX_VALUE, gapMillis, gapMillis);
+	}
+
+	@Override
+	public Flowable<Integer> timedSlowOpen(int openDelayMillis) {
+		timedCancelled.set(false);
+		sleep(openDelayMillis);
+		return Flowable.<Integer>never().doOnCancel(() -> timedCancelled.set(true));
+	}
+
+	@Override
+	public Flowable<Integer> slowSynchronousItem(int delayMillis) {
+		// Unlike fromCallable(), which runs at subscription, map() blocks inside the first request(n)
+		return Flowable.just(42).map(item -> {
+			sleep(delayMillis);
+			return item;
+		});
+	}
+
+	@Override
+	public Single<Integer> neverSingle() {
+		return Single.never();
+	}
+
+	@Override
+	public Completable neverCompletable() {
+		return Completable.never();
+	}
+
 	long backpressureRequests() {
 		return backpressureRequests.get();
 	}
@@ -164,6 +214,19 @@ class MathServiceImpl implements MathService {
 
 	boolean neverFlowableCancelled() {
 		return neverFlowableCancelled.get();
+	}
+
+	boolean timedCancelled() {
+		return timedCancelled.get();
+	}
+
+	static void sleep(long millis) {
+		try {
+			Thread.sleep(millis);
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new RuntimeException(e);
+		}
 	}
 
 	private void addTrackedWindowDemand(long requested) {

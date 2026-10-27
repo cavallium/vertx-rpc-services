@@ -68,6 +68,27 @@ public interface MathService {
 	@ServiceMethod
 	Flowable<byte[]> calculateBytesFlowable(byte[] input);
 
+	@ServiceMethod(firstSignalTimeoutMillis = 800, idleTimeoutMillis = 300)
+	Flowable<Integer> timedRange(int count, int firstDelayMillis, int gapMillis);
+
+	@ServiceMethod(idleTimeoutMillis = 300)
+	Flowable<Integer> timedStall(int count);
+
+	@ServiceMethod(streamTimeoutMillis = 300)
+	Flowable<Integer> timedForever(int gapMillis);
+
+	@ServiceMethod(idleTimeoutMillis = 300)
+	Flowable<Integer> timedSlowOpen(int openDelayMillis);
+
+	@ServiceMethod(timeout = 1)
+	Flowable<Integer> slowSynchronousItem(int delayMillis);
+
+	@ServiceMethod(timeout = 1)
+	Single<Integer> neverSingle();
+
+	@ServiceMethod(timeout = 1)
+	Completable neverCompletable();
+
 	record BooleanOperation(boolean a, Boolean b) {}
 
 	record ComputedBooleanOperation(BooleanOperation input, boolean result) {}
