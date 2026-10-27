@@ -32,10 +32,6 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
-import it.cavallium.vertx.rpcservice.ServiceMethodReturnValue.ServiceMethodReturnValueMessageCodec;
-import it.cavallium.vertx.rpcservice.ServiceMethodRequest.ServiceMethodRequestMessageCodec;
-import it.cavallium.vertx.rpcservice.ServiceStreamControl.ServiceStreamControlMessageCodec;
-import it.cavallium.vertx.rpcservice.ServiceStreamMessage.ServiceStreamMessageMessageCodec;
 import it.cavallium.vertx.rpcservice.ServiceTimeoutException.Kind;
 import org.reactivestreams.Subscriber;
 import org.reactivestreams.Subscription;
@@ -47,6 +43,7 @@ public class ServiceServer<T> implements RxCloseable {
 	private final Class<? super T> serviceClass;
 	private final Vertx vertx;
 	private final boolean localOnly;
+	private final boolean encodeEagerly;
 	private final List<MessageConsumer<ServiceMethodRequest>> consumers;
 	private final Set<ServerStreamState> activeStreams;
 	private static final ServiceMethodReturnValue<?> EMPTY_RESULT = new ServiceMethodReturnValue<>(null);
@@ -59,11 +56,9 @@ public class ServiceServer<T> implements RxCloseable {
 		this.serviceClass = serviceClass;
 		this.vertx = vertx;
 		this.localOnly = localOnly;
+		this.encodeEagerly = ServiceUtils.encodesEagerly(vertx, localOnly);
 		this.activeStreams = ConcurrentHashMap.newKeySet();
-		ServiceUtils.tryRegisterDefaultCodec(vertx, ServiceMethodRequest.class, ServiceMethodRequestMessageCodec.INSTANCE);
-		ServiceUtils.tryRegisterDefaultCodec(vertx, ServiceMethodReturnValue.class, ServiceMethodReturnValueMessageCodec.INSTANCE);
-		ServiceUtils.tryRegisterDefaultCodec(vertx, ServiceStreamControl.class, ServiceStreamControlMessageCodec.INSTANCE);
-		ServiceUtils.tryRegisterDefaultCodec(vertx, ServiceStreamMessage.class, ServiceStreamMessageMessageCodec.INSTANCE);
+		ServiceUtils.registerCodecs(vertx);
 
 		if (!serviceClass.isInterface() && serviceClass.isAnnotationPresent(ServiceClass.class)) {
 			throw new UnsupportedOperationException("Only interfaces are allowed");
@@ -117,9 +112,7 @@ public class ServiceServer<T> implements RxCloseable {
 				if (req.arguments() != null) {
 					var genericParameterTypes = declaredMethod.getGenericParameterTypes();
 					for (int i = 0; i < req.arguments().length; i++) {
-						var arg = req.arguments()[i];
-						var parameterType = genericParameterTypes[i];
-						req.arguments()[i] = ServiceUtils.castToType(true, parameterType, arg);
+						req.arguments()[i] = ServiceUtils.fromWire(req.arguments()[i], genericParameterTypes[i]);
 					}
 				}
 
@@ -153,8 +146,17 @@ public class ServiceServer<T> implements RxCloseable {
 		state.open(source, msg);
 	}
 
-	private static @NotNull Consumer<Object> getReplyHandler(Message<ServiceMethodRequest> msg) {
-		return ok -> msg.reply(new ServiceMethodReturnValue<>(ok));
+	private @NotNull Consumer<Object> getReplyHandler(Message<ServiceMethodRequest> msg) {
+		return ok -> {
+			Object value;
+			try {
+				value = encodeEagerly ? ServiceUtils.toWire(ok) : ok;
+			} catch (RuntimeException encodeFailure) {
+				msg.fail(500, formatError(encodeFailure));
+				return;
+			}
+			msg.reply(new ServiceMethodReturnValue<>(value));
+		};
 	}
 
 	private static @NotNull Consumer<Throwable> getErrorHandler(Message<ServiceMethodRequest> msg) {
@@ -364,6 +366,14 @@ public class ServiceServer<T> implements RxCloseable {
 		public void onNext(Object item) {
 			if (clock != null) {
 				clock.signal();
+			}
+			if (encodeEagerly) {
+				try {
+					item = ServiceUtils.toWire(item);
+				} catch (RuntimeException encodeFailure) {
+					failStream(encodeFailure);
+					return;
+				}
 			}
 			Throwable failure = null;
 			synchronized (terminalLock) {

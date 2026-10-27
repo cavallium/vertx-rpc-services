@@ -3,7 +3,6 @@ package it.cavallium.vertx.rpcservice;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.eventbus.MessageCodec;
 import java.util.ArrayList;
-import it.cavallium.vertx.rpcservice.DataCodec.DataMessageCodec;
 
 record ServiceMethodRequest(Object[] arguments) {
 
@@ -12,30 +11,28 @@ record ServiceMethodRequest(Object[] arguments) {
 
 		public static final ServiceMethodRequestMessageCodec INSTANCE
 			= new ServiceMethodRequestMessageCodec();
-		private final DataMessageCodec dataCodec;
 
 		private ServiceMethodRequestMessageCodec() {
-			this.dataCodec = new DataMessageCodec();
 		}
 
 		@Override
 		public void encodeToWire(Buffer buffer, ServiceMethodRequest request) {
 			if (request.arguments != null) {
-				for (int i = 0; i < request.arguments.length; i++) {
-					var argument = request.arguments[i];
-					dataCodec.encodeToWire(buffer, argument);
+				for (var argument : request.arguments) {
+					ServiceUtils.writeJson(buffer, argument);
 				}
 			}
 		}
 
 		@Override
 		public ServiceMethodRequest decodeFromWire(int pos, Buffer buffer) {
-			var resultArgs = new ArrayList<>();
+			// Stateless: Vert.x decodes lazily on each consumer's context, so one codec instance decodes concurrently
+			var arguments = new ArrayList<>();
 			while (pos < buffer.length()) {
-				resultArgs.add(dataCodec.decodeFromWire(pos, buffer));
-				pos = dataCodec.getPos2();
+				arguments.add(ServiceUtils.readJson(buffer, pos));
+				pos = ServiceUtils.afterJson(buffer, pos);
 			}
-			return new ServiceMethodRequest(resultArgs.toArray(Object[]::new));
+			return new ServiceMethodRequest(arguments.toArray());
 		}
 
 		@Override

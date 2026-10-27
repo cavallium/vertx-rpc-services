@@ -69,6 +69,11 @@
 			<groupId>io.vertx</groupId>
 			<artifactId>vertx-rx-java3</artifactId>
 		</dependency>
+		<dependency>
+			<!-- Vert.x core only declares it optional; values are decoded with their declared types through it -->
+			<groupId>com.fasterxml.jackson.core</groupId>
+			<artifactId>jackson-databind</artifactId>
+		</dependency>
 
 		<dependency>
 			<groupId>org.jetbrains</groupId>
@@ -76,6 +81,12 @@
 			<version>24.1.0</version>
 		</dependency>
 
+		<dependency>
+			<!-- A real two-node cluster in one JVM, for the tests of the clustered send path -->
+			<groupId>io.vertx</groupId>
+			<artifactId>vertx-hazelcast</artifactId>
+			<scope>test</scope>
+		</dependency>
 		<dependency>
 			<groupId>org.junit.jupiter</groupId>
 			<artifactId>junit-jupiter-api</artifactId>

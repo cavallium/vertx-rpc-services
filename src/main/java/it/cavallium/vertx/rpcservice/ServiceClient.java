@@ -11,10 +11,6 @@ import io.vertx.core.eventbus.ReplyException;
 import io.vertx.rxjava3.core.Vertx;
 import io.vertx.rxjava3.core.eventbus.Message;
 import io.vertx.rxjava3.core.eventbus.MessageConsumer;
-import it.cavallium.vertx.rpcservice.ServiceMethodRequest.ServiceMethodRequestMessageCodec;
-import it.cavallium.vertx.rpcservice.ServiceMethodReturnValue.ServiceMethodReturnValueMessageCodec;
-import it.cavallium.vertx.rpcservice.ServiceStreamControl.ServiceStreamControlMessageCodec;
-import it.cavallium.vertx.rpcservice.ServiceStreamMessage.ServiceStreamMessageMessageCodec;
 import it.cavallium.vertx.rpcservice.ServiceTimeoutException.Kind;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
@@ -45,6 +41,7 @@ public class ServiceClient<T> {
 
 	private final Vertx vertx;
 	private final boolean localOnly;
+	private final boolean encodeEagerly;
 	private final T instance;
 
 	enum ReturnArity {
@@ -65,10 +62,8 @@ public class ServiceClient<T> {
 	public ServiceClient(Vertx vertx, Class<T> serviceClass, boolean localOnly) {
 		this.vertx = vertx;
 		this.localOnly = localOnly;
-		ServiceUtils.tryRegisterDefaultCodec(vertx, ServiceMethodRequest.class, ServiceMethodRequestMessageCodec.INSTANCE);
-		ServiceUtils.tryRegisterDefaultCodec(vertx, ServiceMethodReturnValue.class, ServiceMethodReturnValueMessageCodec.INSTANCE);
-		ServiceUtils.tryRegisterDefaultCodec(vertx, ServiceStreamControl.class, ServiceStreamControlMessageCodec.INSTANCE);
-		ServiceUtils.tryRegisterDefaultCodec(vertx, ServiceStreamMessage.class, ServiceStreamMessageMessageCodec.INSTANCE);
+		this.encodeEagerly = ServiceUtils.encodesEagerly(vertx, localOnly);
+		ServiceUtils.registerCodecs(vertx);
 
 		if (!serviceClass.isInterface() && serviceClass.isAnnotationPresent(ServiceClass.class)) {
 			throw new UnsupportedOperationException("Only interfaces are allowed");
@@ -182,24 +177,31 @@ public class ServiceClient<T> {
 			var methodData = methodDataMap.get(method);
 			var deliveryOptions = methodDeliveryOptionsMap.get(method);
 			var address = methodData.address;
-			var request = new ServiceMethodRequest(args);
-			var requestSingle = Single.defer(() -> vertx.eventBus().<ServiceMethodReturnValue<?>>request(address, request, deliveryOptions));
-
 			var returnType = methodData.returnType();
-			var errorMappedSingle = requestSingle.onErrorResumeNext(ServiceClient::mapReplyExceptionSingle);
+			// Encoded on subscription, like the request itself, so the sent arguments are the ones at subscription time
+			var errorMappedSingle = Single.defer(() -> vertx.eventBus()
+					.<ServiceMethodReturnValue<?>>rxRequest(address, newRequest(args), deliveryOptions))
+				.onErrorResumeNext(ServiceClient::mapReplyExceptionSingle);
 
 			return switch (methodData.arity) {
 				case COMPLETABLE -> errorMappedSingle.ignoreElement();
-				case FLOWABLE -> new RemoteFlowable<>(address, request, deliveryOptions, returnType, methodData.streamTimeouts());
+				case FLOWABLE -> Flowable.defer(() ->
+					new RemoteFlowable<>(address, newRequest(args), deliveryOptions, returnType, methodData.streamTimeouts()));
 				case MAYBE -> errorMappedSingle.mapOptional(msg -> {
 					var value = msg.body().value();
-					return Optional.ofNullable(ServiceUtils.castToType(true, returnType, value));
+					return Optional.ofNullable(ServiceUtils.fromWire(value, returnType));
 				});
 				case SINGLE -> errorMappedSingle.map(msg -> {
 					var value = msg.body().value();
-					return Objects.requireNonNull(ServiceUtils.castToType(true, returnType, value));
+					return Objects.requireNonNull(ServiceUtils.fromWire(value, returnType));
 				});
 			};
+		}
+
+		private ServiceMethodRequest newRequest(Object[] args) {
+			return new ServiceMethodRequest(encodeEagerly && args != null
+				? Arrays.stream(args).map(ServiceUtils::toWire).toArray()
+				: args);
 		}
 	}
 
@@ -341,7 +343,7 @@ public class ServiceClient<T> {
 				.<ServiceMethodReturnValue<?>>request(address, request, deliveryOptions)
 				.onErrorResumeNext(ServiceClient::mapReplyExceptionSingle)
 				.subscribe(msg -> {
-					var value = msg.body().value();
+					var value = ServiceUtils.fromWire(msg.body().value(), String.class);
 					if (!(value instanceof String streamControlAddress) || streamControlAddress.isBlank()) {
 						terminateWithError(new IllegalStateException("Remote Flowable stream did not return a control address"), false);
 						return;
@@ -446,7 +448,7 @@ public class ServiceClient<T> {
 			}
 			R value;
 			try {
-				value = (R) ServiceUtils.castToType(true, itemType, encodedValue);
+				value = (R) ServiceUtils.fromWire(encodedValue, itemType);
 			} catch (Throwable err) {
 				terminateWithError(err, true);
 				return false;
