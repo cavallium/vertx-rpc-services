@@ -1,14 +1,22 @@
 package it.cavallium.vertx.rpcservice.service;
 
+import io.reactivex.rxjava3.core.Single;
+import io.vertx.core.eventbus.ReplyException;
+import io.vertx.core.eventbus.ReplyFailure;
 import io.vertx.rxjava3.core.Vertx;
 import it.cavallium.vertx.rpcservice.RemoteServiceException;
+import it.cavallium.vertx.rpcservice.ServiceClass;
 import it.cavallium.vertx.rpcservice.ServiceClient;
+import it.cavallium.vertx.rpcservice.ServiceMethod;
 import it.cavallium.vertx.rpcservice.ServiceServer;
 import it.cavallium.vertx.rpcservice.WireCodecs;
 import it.cavallium.vertx.rpcservice.service.MathService.BooleanOperation;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -56,9 +64,55 @@ public class TestService {
 				() -> client.failWithNestedThrowable().blockingGet());
 			var message = error.getMessage();
 			Assertions.assertEquals(500, error.getFailureCode());
-			Assertions.assertTrue(message.contains("java.lang.IllegalArgumentException: top-level marker"));
+			Assertions.assertNull(error.getFailureType());
+			Assertions.assertEquals("Remote service error (code 500): java.lang.IllegalArgumentException: top-level marker",
+				message.lines().findFirst().orElseThrow());
+			Assertions.assertEquals(1, occurrences(message, "top-level marker"), message);
 			Assertions.assertTrue(message.contains("Suppressed: java.lang.UnsupportedOperationException: suppressed marker"));
 			Assertions.assertTrue(message.contains("Caused by: java.lang.IllegalStateException: root cause marker"));
+		});
+	}
+
+	@Test
+	public void forwardedFailuresCarryTheRemoteTraceOnce() {
+		var vertx = Vertx.vertx();
+		try {
+			new ServiceServer<>(vertx, () -> Single.error(new IllegalStateException("forward marker")), Inner.class);
+			var inner = new ServiceClient<>(vertx, Inner.class).getInstance();
+			// Forwards to the failing service, like a bridge between two clusters
+			new ServiceServer<>(vertx, inner::value, Outer.class);
+			var outer = new ServiceClient<>(vertx, Outer.class).getInstance();
+
+			var error = Assertions.assertThrows(RemoteServiceException.class, () -> outer.value().blockingGet());
+			Assertions.assertEquals(1, occurrences(error.getMessage(), "forward marker"), error.getMessage());
+			var trace = new StringWriter();
+			error.printStackTrace(new PrintWriter(trace));
+			Assertions.assertEquals(1, occurrences(trace.toString(), "forward marker"), trace.toString());
+		} finally {
+			vertx.close().blockingAwait();
+		}
+	}
+
+	@Test
+	public void reportsMissingServices() {
+		var vertx = Vertx.vertx();
+		try {
+			var client = new ServiceClient<>(vertx, Unserved.class).getInstance();
+			var error = Assertions.assertThrows(RemoteServiceException.class, () -> client.value().blockingGet());
+			Assertions.assertEquals(ReplyFailure.NO_HANDLERS, error.getFailureType());
+			Assertions.assertInstanceOf(ReplyException.class, error.getCause());
+			Assertions.assertEquals(1, occurrences(error.getMessage(), "t_service_Unserved#value"), error.getMessage());
+		} finally {
+			vertx.close().blockingAwait();
+		}
+	}
+
+	@Test
+	public void reportsTimeouts() {
+		withClient(wire(), client -> {
+			var error = Assertions.assertThrows(RemoteServiceException.class, () -> client.neverSingle().blockingGet());
+			Assertions.assertEquals(ReplyFailure.TIMEOUT, error.getFailureType());
+			Assertions.assertEquals(-1, error.getFailureCode());
 		});
 	}
 
@@ -78,6 +132,31 @@ public class TestService {
 		Assertions.assertFalse(addresses.isEmpty());
 		Assertions.assertTrue(addresses.stream().allMatch(address -> address.startsWith("t_service_MathService#")));
 		Assertions.assertTrue(addresses.contains("t_service_MathService#calculateAnd"));
+	}
+
+	static int occurrences(String text, String part) {
+		return text.split(Pattern.quote(part), -1).length - 1;
+	}
+
+	@ServiceClass
+	public interface Inner {
+
+		@ServiceMethod
+		Single<Integer> value();
+	}
+
+	@ServiceClass
+	public interface Outer {
+
+		@ServiceMethod
+		Single<Integer> value();
+	}
+
+	@ServiceClass
+	public interface Unserved {
+
+		@ServiceMethod
+		Single<Integer> value();
 	}
 
 	static void withClient(boolean wire, Consumer<MathService> test) {

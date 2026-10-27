@@ -3,7 +3,6 @@ package it.cavallium.vertx.rpcservice;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 
 import io.vertx.rxjava3.core.Vertx;
-import it.cavallium.vertx.rpcservice.ServiceClient.ReturnArity;
 import it.cavallium.vertx.rpcservice.ServiceTimeoutException.Kind;
 import java.lang.reflect.Method;
 import java.util.concurrent.atomic.AtomicLong;

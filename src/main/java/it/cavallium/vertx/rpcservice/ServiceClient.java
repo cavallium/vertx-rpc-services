@@ -4,7 +4,6 @@ import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Single;
-import io.vertx.core.MultiMap;
 import io.vertx.core.eventbus.DeliveryOptions;
 import io.vertx.core.eventbus.MessageConsumerOptions;
 import io.vertx.core.eventbus.ReplyException;
@@ -18,6 +17,7 @@ import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Proxy;
 import java.lang.reflect.Type;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -27,9 +27,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Function;
-import java.util.stream.Collectors;
-import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.reactivestreams.Subscriber;
 import org.reactivestreams.Subscription;
@@ -37,21 +34,13 @@ import org.reactivestreams.Subscription;
 public class ServiceClient<T> {
 
 	private static final long FLOWABLE_REMOTE_WINDOW = 128L;
-	private static final long FLOWABLE_REMOTE_REQUEST_BATCH = 128L;
 
 	private final Vertx vertx;
 	private final boolean localOnly;
 	private final boolean encodeEagerly;
 	private final T instance;
 
-	enum ReturnArity {
-		COMPLETABLE,
-		FLOWABLE,
-		MAYBE,
-		SINGLE
-	}
-
-	private record MethodData(String address, Type returnType, ReturnArity arity, int timeout,
+	private record MethodData(String address, Type returnType, ReturnArity arity, DeliveryOptions deliveryOptions,
 		@Nullable StreamTimeouts streamTimeouts) {}
 
 	public ServiceClient(Vertx vertx, Class<T> serviceClass) {
@@ -65,72 +54,38 @@ public class ServiceClient<T> {
 		this.encodeEagerly = ServiceUtils.encodesEagerly(vertx, localOnly);
 		ServiceUtils.registerCodecs(vertx);
 
-		if (!serviceClass.isInterface() && serviceClass.isAnnotationPresent(ServiceClass.class)) {
-			throw new UnsupportedOperationException("Only interfaces are allowed");
+		var methodData = new HashMap<Method, MethodData>();
+		for (var method : ServiceUtils.serviceMethods(serviceClass)) {
+			methodData.put(method, processMethod(serviceClass, method));
 		}
-
-		Map<Method, MethodData> methodData = processMethods(serviceClass, serviceClass.getDeclaredMethods());
-		this.instance = (T) Proxy.newProxyInstance(this.getClass().getClassLoader(),
+		// The interface's own loader: the library's may not see it
+		this.instance = (T) Proxy.newProxyInstance(serviceClass.getClassLoader(),
 			new Class[]{serviceClass},
 			new DynamicInvocationHandler(serviceClass, methodData)
 		);
 	}
 
-	private Map<Method, MethodData> processMethods(Class<T> serviceClass, Method[] declaredMethods) {
-		return Arrays
-			.stream(declaredMethods)
-			.filter(method -> method.isAnnotationPresent(ServiceMethod.class))
-			.filter(method -> !method.isDefault())
-			.collect(Collectors.toMap(Function.identity(), method -> {
-				var annotation = method.getAnnotation(ServiceMethod.class);
-				String address = ServiceUtils.getMethodEventBusAddress(serviceClass, method);
-				final ReturnArity arity = getReturnArity(serviceClass, method);
-				var timeout = ServiceUtils.getMethodTimeoutSeconds(method);
-				var streamTimeouts = StreamTimeouts.of(method, annotation, arity);
-				if (arity == ReturnArity.COMPLETABLE) {
-					return new MethodData(address, null, ReturnArity.COMPLETABLE, timeout, null);
-				} else {
-					Type returnType = method.getGenericReturnType();
-					if (returnType instanceof ParameterizedType parameterizedType) {
-						Type[] typeArguments = parameterizedType.getActualTypeArguments();
-						if (typeArguments.length != 1) {
-							throw new UnsupportedOperationException(
-								"Method return type is not valid for service \"" + serviceClass + "\", method \"" + method
-									+ "\", it should be Single<?>, Maybe<?>, or Flowable<?> with a single type parameter");
-						}
-						var returnTypeInner = typeArguments[0];
-						return new MethodData(address, returnTypeInner, arity, timeout, streamTimeouts);
-					} else {
-						throw new UnsupportedOperationException(
-							"Method return type is not valid for service \"" + serviceClass + "\", method \"" + method
-								+ "\", it should be Single<?>, Maybe<?>, or Flowable<?> with a valid type parameter");
-					}
-				}
-			}));
-	}
-
-	static <T> @NotNull ReturnArity getReturnArity(Class<T> serviceClass, Method method) {
-		Class<?> returnTypeClass = method.getReturnType();
-		ReturnArity arity;
-		if (returnTypeClass.equals(Completable.class)) {
-			arity = ReturnArity.COMPLETABLE;
-		} else if (returnTypeClass.equals(Flowable.class)) {
-			arity = ReturnArity.FLOWABLE;
-		} else if (returnTypeClass.equals(Maybe.class)) {
-			arity = ReturnArity.MAYBE;
-		} else if (returnTypeClass.equals(Single.class)) {
-			arity = ReturnArity.SINGLE;
-		} else {
-			throw new UnsupportedOperationException(
-				"Method return type is not valid for service \"" + serviceClass + "\", method \"" + method
-					+ "\", it should be Single<?>, Maybe<?>, Flowable<?>, or Completable");
+	private MethodData processMethod(Class<T> serviceClass, Method method) {
+		var address = ServiceUtils.getMethodEventBusAddress(serviceClass, method);
+		var arity = ReturnArity.of(method);
+		var deliveryOptions = new DeliveryOptions()
+			.setLocalOnly(localOnly)
+			.setSendTimeout(ServiceUtils.getMethodTimeoutSeconds(method) * 1000L);
+		var streamTimeouts = StreamTimeouts.of(method, method.getAnnotation(ServiceMethod.class), arity);
+		if (arity == ReturnArity.COMPLETABLE) {
+			return new MethodData(address, null, arity, deliveryOptions, null);
 		}
-		return arity;
+		if (!(method.getGenericReturnType() instanceof ParameterizedType parameterizedType)) {
+			throw new UnsupportedOperationException("Method return type is not valid for method \"" + method
+				+ "\", it should be Single<?>, Maybe<?>, or Flowable<?> with a valid type parameter");
+		}
+		return new MethodData(address, parameterizedType.getActualTypeArguments()[0], arity, deliveryOptions,
+			streamTimeouts);
 	}
 
 	private static Throwable mapReplyException(Throwable err) {
 		if (err instanceof ReplyException re) {
-			return new RemoteServiceException(re.failureCode(), re.getMessage(), re.getMessage());
+			return new RemoteServiceException(re);
 		}
 		return err;
 	}
@@ -142,41 +97,33 @@ public class ServiceClient<T> {
 	private class DynamicInvocationHandler implements InvocationHandler {
 
 		private final Class<T> serviceClass;
-		private final Map<Method, ServiceClient.MethodData> methodDataMap;
-		private final Map<Method, DeliveryOptions> methodDeliveryOptionsMap;
-		private final Object object;
-
+		private final Map<Method, MethodData> methodDataMap;
 
 		public DynamicInvocationHandler(Class<T> serviceClass, Map<Method, MethodData> methodDataMap) {
 			this.serviceClass = serviceClass;
 			this.methodDataMap = methodDataMap;
-			this.methodDeliveryOptionsMap = methodDataMap.entrySet()
-					.stream()
-					.collect(Collectors.toMap(Map.Entry::getKey, e -> new DeliveryOptions()
-														.setLocalOnly(localOnly)
-                            .setSendTimeout(e.getValue().timeout() * 1000L)));
-			this.object = new Object();
 		}
 
 		@SuppressWarnings("ReactiveStreamsUnusedPublisher")
 		@Override
 		public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
-			if (!method.isAnnotationPresent(ServiceMethod.class)) {
-				if (method.getDeclaringClass() == Object.class) {
-					return method.invoke(object, args);
-				} else if (method.isDefault()) {
-					try {
-						return InvocationHandler.invokeDefault(proxy, method, args);
-					} catch (Throwable e) {
-						throw new RuntimeException(e);
-					}
-				} else {
-					throw new UnsupportedOperationException("Method \"" + method + "\" is not annotated with @ServiceMethod!");
-				}
+			if (method.getDeclaringClass() == Object.class) {
+				return switch (method.getName()) {
+					case "equals" -> proxy == args[0];
+					case "hashCode" -> System.identityHashCode(proxy);
+					case "toString" -> "ServiceClient proxy of " + serviceClass.getName();
+					default -> throw new UnsupportedOperationException("Method \"" + method + "\" is not supported");
+				};
 			}
 			var methodData = methodDataMap.get(method);
-			var deliveryOptions = methodDeliveryOptionsMap.get(method);
-			var address = methodData.address;
+			if (methodData == null) {
+				if (method.isDefault()) {
+					return InvocationHandler.invokeDefault(proxy, method, args);
+				}
+				throw new UnsupportedOperationException("Method \"" + method + "\" is not annotated with @ServiceMethod!");
+			}
+			var deliveryOptions = methodData.deliveryOptions();
+			var address = methodData.address();
 			var returnType = methodData.returnType();
 			// Encoded on subscription, like the request itself, so the sent arguments are the ones at subscription time
 			var errorMappedSingle = Single.defer(() -> vertx.eventBus()
@@ -419,7 +366,7 @@ public class ServiceClient<T> {
 					}
 				}
 			}
-			return new RemoteServiceException(body.failureCode(), body.errorMessage(), body.errorMessage());
+			return new RemoteServiceException(body.failureCode(), body.errorMessage(), null);
 		}
 
 		private ServiceTimeoutException timeoutError(Kind kind, boolean detectedByService) {
@@ -442,7 +389,7 @@ public class ServiceClient<T> {
 
 		@SuppressWarnings("unchecked")
 		private boolean handleNextValue(Object encodedValue) {
-			if (!tryConsumeRemoteOutstanding() || !tryConsumeRequested()) {
+			if (!ServiceUtils.tryTakeOne(remoteOutstanding) || !ServiceUtils.tryTakeOne(requested)) {
 				terminateWithError(new IllegalStateException("Remote Flowable emitted more items than requested"), true);
 				return false;
 			}
@@ -460,33 +407,6 @@ public class ServiceClient<T> {
 				return false;
 			}
 			return !cancelled.get() && !terminated.get();
-		}
-
-		private boolean tryConsumeRemoteOutstanding() {
-			while (true) {
-				var current = remoteOutstanding.get();
-				if (current <= 0L) {
-					return false;
-				}
-				if (remoteOutstanding.compareAndSet(current, current - 1L)) {
-					return true;
-				}
-			}
-		}
-
-		private boolean tryConsumeRequested() {
-			while (true) {
-				var current = requested.get();
-				if (current == Long.MAX_VALUE) {
-					return true;
-				}
-				if (current <= 0L) {
-					return false;
-				}
-				if (requested.compareAndSet(current, current - 1L)) {
-					return true;
-				}
-			}
 		}
 
 		private void drainRemoteDemand() {
@@ -509,10 +429,6 @@ public class ServiceClient<T> {
 					continue;
 				}
 				var capacity = FLOWABLE_REMOTE_WINDOW - outstanding;
-				if (capacity <= 0L) {
-					missed = drainWip.addAndGet(-missed);
-					continue;
-				}
 				var requestedNow = requested.get();
 				var demand = requestedNow == Long.MAX_VALUE ? Long.MAX_VALUE : requestedNow - outstanding;
 				if (demand <= 0L) {
@@ -522,7 +438,7 @@ public class ServiceClient<T> {
 					missed = drainWip.addAndGet(-missed);
 					continue;
 				}
-				var batch = Math.min(Math.min(demand, capacity), FLOWABLE_REMOTE_REQUEST_BATCH);
+				var batch = Math.min(demand, capacity);
 				if (remoteOutstanding.compareAndSet(outstanding, outstanding + batch)) {
 					sendControlRequest(batch);
 				}

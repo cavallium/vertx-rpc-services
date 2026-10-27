@@ -1,6 +1,5 @@
 package it.cavallium.vertx.rpcservice;
 
-import static it.cavallium.vertx.rpcservice.ServiceClient.getReturnArity;
 import static it.cavallium.vertx.rpcservice.ServiceUtils.getMethodEventBusAddress;
 
 import io.reactivex.rxjava3.core.Completable;
@@ -22,8 +21,8 @@ import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -40,94 +39,89 @@ public class ServiceServer<T> implements RxCloseable {
 
 	private static final int FLOWABLE_ITEM_BATCH_SIZE = 128;
 
-	private final Class<? super T> serviceClass;
 	private final Vertx vertx;
 	private final boolean localOnly;
 	private final boolean encodeEagerly;
 	private final List<MessageConsumer<ServiceMethodRequest>> consumers;
 	private final Set<ServerStreamState> activeStreams;
 	private static final ServiceMethodReturnValue<?> EMPTY_RESULT = new ServiceMethodReturnValue<>(null);
+	private static final Object[] NO_ARGUMENTS = new Object[0];
 
 	public ServiceServer(Vertx vertx, T service, Class<? super T> serviceClass) {
 		this(vertx, service, serviceClass, false);
 	}
 
 	public ServiceServer(Vertx vertx, T service, Class<? super T> serviceClass, boolean localOnly) {
-		this.serviceClass = serviceClass;
 		this.vertx = vertx;
 		this.localOnly = localOnly;
 		this.encodeEagerly = ServiceUtils.encodesEagerly(vertx, localOnly);
 		this.activeStreams = ConcurrentHashMap.newKeySet();
 		ServiceUtils.registerCodecs(vertx);
 
-		if (!serviceClass.isInterface() && serviceClass.isAnnotationPresent(ServiceClass.class)) {
-			throw new UnsupportedOperationException("Only interfaces are allowed");
+		var methods = ServiceUtils.serviceMethods(serviceClass);
+		// Validate every method before registering anything
+		var handlers = methods.stream().map(method -> createRequestHandler(service, method)).toList();
+		var consumers = new ArrayList<MessageConsumer<ServiceMethodRequest>>(methods.size());
+		for (int i = 0; i < methods.size(); i++) {
+			var consumerOptions = new MessageConsumerOptions()
+				.setAddress(getMethodEventBusAddress(serviceClass, methods.get(i)))
+				.setLocalOnly(localOnly);
+			consumers.add(vertx.eventBus().consumer(consumerOptions, handlers.get(i)));
 		}
+		this.consumers = List.copyOf(consumers);
+	}
 
-		record ServiceMethodDefinition(Method method, String address, Handler<Message<ServiceMethodRequest>> handler) {}
-
-		this.consumers = Arrays.stream(serviceClass.getDeclaredMethods())
-			.filter(method -> method.isAnnotationPresent(ServiceMethod.class))
-			.map(method -> {
-				var address = getMethodEventBusAddress(serviceClass, method);
-				var handler = this.createRequestHandler(service, method);
-				return new ServiceMethodDefinition(method, address, handler);
-			})
-			.map(definition -> {
-				var consumerOptions = new MessageConsumerOptions().setAddress(definition.address).setLocalOnly(localOnly);
-				return vertx.eventBus().consumer(consumerOptions, definition.handler);
-			})
+	/**
+	 * The event bus addresses of the methods of a service interface: {@code t_service_{SimpleName}#{methodName}}.
+	 */
+	public static List<String> eventBusAddresses(Class<?> serviceClass) {
+		return ServiceUtils.serviceMethods(serviceClass)
+			.stream()
+			.map(method -> getMethodEventBusAddress(serviceClass, method))
 			.toList();
 	}
 
-	public static List<String> eventBusAddresses(Class<?> serviceClass) {
-		return Arrays.stream(serviceClass.getDeclaredMethods())
-				.filter(method -> method.isAnnotationPresent(ServiceMethod.class))
-				.map(method -> getMethodEventBusAddress(serviceClass, method))
-				.toList();
-	}
-
-	private Handler<Message<ServiceMethodRequest>> createRequestHandler(T service, Method declaredMethod) {
-		var lookup = MethodHandles.publicLookup();
+	private Handler<Message<ServiceMethodRequest>> createRequestHandler(T service, Method method) {
 		MethodHandle mh;
-		int paramsCount;
 		try {
-			mh = lookup.unreflect(declaredMethod).bindTo(service);
-			paramsCount = declaredMethod.getParameterCount();
+			mh = MethodHandles.publicLookup().unreflect(method).bindTo(service);
 		} catch (IllegalAccessException e) {
-			throw new RuntimeException(e);
+			throw new IllegalArgumentException("Service method \"" + method + "\" is not accessible", e);
 		}
-		var arity = getReturnArity(serviceClass, declaredMethod);
-		var streamTimeouts = StreamTimeouts.of(declaredMethod, declaredMethod.getAnnotation(ServiceMethod.class), arity);
-		var registrationTimeoutMs = ServiceUtils.getMethodTimeoutSeconds(declaredMethod) * 1000L;
+		var parameterTypes = method.getGenericParameterTypes();
+		var arity = ReturnArity.of(method);
+		var streamTimeouts = StreamTimeouts.of(method, method.getAnnotation(ServiceMethod.class), arity);
+		var registrationTimeoutMs = ServiceUtils.getMethodTimeoutSeconds(method) * 1000L;
 		return msg -> {
+			Object[] arguments;
 			try {
-				var req = msg.body();
-
-				if (req.arguments() == null && paramsCount > 0) {
-					msg.fail(500, "Arguments array is null, expected " + paramsCount + " arguments");
+				var received = Objects.requireNonNullElse(msg.body().arguments(), NO_ARGUMENTS);
+				if (received.length != parameterTypes.length) {
+					msg.fail(400, "Service method \"" + method + "\" takes " + parameterTypes.length
+						+ " arguments, the client sent " + received.length);
 					return;
 				}
-
-				if (req.arguments() != null) {
-					var genericParameterTypes = declaredMethod.getGenericParameterTypes();
-					for (int i = 0; i < req.arguments().length; i++) {
-						req.arguments()[i] = ServiceUtils.fromWire(req.arguments()[i], genericParameterTypes[i]);
-					}
+				arguments = new Object[received.length];
+				for (int i = 0; i < received.length; i++) {
+					arguments[i] = ServiceUtils.fromWire(received[i], parameterTypes[i]);
 				}
-
+			} catch (Throwable e) {
+				msg.fail(400, formatError(e));
+				return;
+			}
+			try {
+				var result = mh.invokeWithArguments(arguments);
+				if (result == null) {
+					msg.fail(500, "Service method \"" + method + "\" returned null");
+					return;
+				}
 				switch (arity) {
-					case COMPLETABLE -> ((Completable) mh.invokeWithArguments(req.arguments()))
+					case COMPLETABLE -> ((Completable) result)
 						.subscribe(getEmptyReplyHandler(msg), getErrorHandler(msg));
-					case FLOWABLE -> openFlowableStream(
-						msg,
-						(Flowable<?>) mh.invokeWithArguments(req.arguments()),
-						registrationTimeoutMs,
-						streamTimeouts
-					);
-					case MAYBE -> ((Maybe<?>) mh.invokeWithArguments(req.arguments()))
+					case FLOWABLE -> openFlowableStream(msg, (Flowable<?>) result, registrationTimeoutMs, streamTimeouts);
+					case MAYBE -> ((Maybe<?>) result)
 						.subscribe(getReplyHandler(msg), getErrorHandler(msg), getEmptyReplyHandler(msg));
-					case SINGLE -> ((Single<?>) mh.invokeWithArguments(req.arguments()))
+					case SINGLE -> ((Single<?>) result)
 						.subscribe(getReplyHandler(msg), getErrorHandler(msg));
 				}
 			} catch (Throwable e) {
@@ -382,7 +376,7 @@ public class ServiceServer<T> implements RxCloseable {
 				}
 				if (responseAddress == null) {
 					failure = new MissingBackpressureException("Remote Flowable emitted before the client registered a response address");
-				} else if (!tryConsumeRequested()) {
+				} else if (!ServiceUtils.tryTakeOne(requested)) {
 					failure = new MissingBackpressureException("Remote Flowable emitted more items than requested");
 				} else if (!isBatchingRequestThread()) {
 					flushPendingItemsLocked();
@@ -414,21 +408,6 @@ public class ServiceServer<T> implements RxCloseable {
 		@Override
 		public void onComplete() {
 			sendOrStoreTerminal(ServiceStreamMessage.complete());
-		}
-
-		private boolean tryConsumeRequested() {
-			while (true) {
-				var current = requested.get();
-				if (current <= 0L) {
-					return false;
-				}
-				if (current == Long.MAX_VALUE) {
-					return true;
-				}
-				if (requested.compareAndSet(current, current - 1L)) {
-					return true;
-				}
-			}
 		}
 
 		private String getResponseAddress() {

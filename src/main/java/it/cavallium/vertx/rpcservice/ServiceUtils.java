@@ -8,10 +8,15 @@ import io.vertx.rxjava3.core.Vertx;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.lang.reflect.Type;
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -21,12 +26,37 @@ class ServiceUtils {
 		Character.MAX_RADIX);
 	private static final AtomicLong STREAM_ADDRESS_SEQUENCE = new AtomicLong();
 
-	static String getMethodEventBusAddress(Class<?> serviceClass, Method method) {
-		return getMethodEventBusAddress(getMethodEventBusAddressPrefix(serviceClass), method);
+	/**
+	 * The remote methods of a service interface, as clients and servers both see them: its public methods annotated
+	 * with {@link ServiceMethod}, inherited and default ones included, sorted by name.
+	 */
+	static List<Method> serviceMethods(Class<?> serviceClass) {
+		if (!serviceClass.isInterface() || !serviceClass.isAnnotationPresent(ServiceClass.class)) {
+			throw new IllegalArgumentException(
+				"Service \"" + serviceClass.getName() + "\" must be an interface annotated with @ServiceClass");
+		}
+		var methods = new ArrayList<Method>();
+		var names = new HashSet<String>();
+		for (var method : serviceClass.getMethods()) {
+			if (!method.isAnnotationPresent(ServiceMethod.class) || method.isSynthetic()) {
+				continue;
+			}
+			if (Modifier.isStatic(method.getModifiers())) {
+				throw new IllegalArgumentException("Static method \"" + method + "\" cannot be a @ServiceMethod");
+			}
+			// The address is derived from the name only
+			if (!names.add(method.getName())) {
+				throw new IllegalArgumentException("Service \"" + serviceClass.getName()
+					+ "\" has more than one @ServiceMethod named \"" + method.getName() + "\": overloads are not supported");
+			}
+			methods.add(method);
+		}
+		methods.sort(Comparator.comparing(Method::getName));
+		return methods;
 	}
 
-	static String getMethodEventBusAddress(String prefix, Method method) {
-		return prefix + method.getName();
+	static String getMethodEventBusAddress(Class<?> serviceClass, Method method) {
+		return "t_service_" + serviceClass.getSimpleName() + "#" + method.getName();
 	}
 
 	static int getMethodTimeoutSeconds(Method method) {
@@ -35,10 +65,6 @@ class ServiceUtils {
 			throw new IllegalArgumentException("Timeout of method \"" + method + "\" must be at least 1 second");
 		}
 		return timeout;
-	}
-
-	static String getMethodEventBusAddressPrefix(Class<?> serviceClass) {
-		return "t_service_" + serviceClass.getSimpleName() + "#";
 	}
 
 	static String newStreamAddress(String prefix) {
@@ -65,6 +91,24 @@ class ServiceUtils {
 			// be left without a codec. Vert.x reports both with this exception only, and checks the class first.
 			if (!String.valueOf(e.getMessage()).startsWith("Already a default codec registered for class")) {
 				throw e;
+			}
+		}
+	}
+
+	/**
+	 * Takes one item from a demand counter unless it is zero; {@code Long.MAX_VALUE} is unbounded.
+	 */
+	static boolean tryTakeOne(AtomicLong demand) {
+		while (true) {
+			var current = demand.get();
+			if (current == Long.MAX_VALUE) {
+				return true;
+			}
+			if (current <= 0L) {
+				return false;
+			}
+			if (demand.compareAndSet(current, current - 1L)) {
+				return true;
 			}
 		}
 	}

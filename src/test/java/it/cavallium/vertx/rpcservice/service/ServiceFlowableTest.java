@@ -107,7 +107,9 @@ public class ServiceFlowableTest {
 				.awaitDone(5, TimeUnit.SECONDS)
 				.assertNoValues()
 				.assertError(err -> err instanceof RemoteServiceException
-					&& err.getMessage().contains("java.lang.IllegalArgumentException: top-level marker")
+					&& err.getMessage().startsWith(
+						"Remote service error (code 500): java.lang.IllegalArgumentException: top-level marker\n")
+					&& TestService.occurrences(err.getMessage(), "top-level marker") == 1
 					&& err.getMessage().contains("Suppressed: java.lang.UnsupportedOperationException: suppressed marker")
 					&& err.getMessage().contains("Caused by: java.lang.IllegalStateException: root cause marker"));
 
