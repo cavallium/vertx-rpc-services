@@ -21,6 +21,7 @@ class MathServiceImpl implements MathService {
 	private final AtomicLong neverFlowableRequests = new AtomicLong();
 	private final AtomicBoolean neverFlowableCancelled = new AtomicBoolean();
 	private final AtomicBoolean timedCancelled = new AtomicBoolean();
+	private final AtomicLong neverUnaryDisposals = new AtomicLong();
 
 	@Override
 	public Single<Boolean> calculateNot(boolean a) {
@@ -180,12 +181,12 @@ class MathServiceImpl implements MathService {
 
 	@Override
 	public Single<Integer> neverSingle() {
-		return Single.never();
+		return Single.<Integer>never().doOnDispose(neverUnaryDisposals::incrementAndGet);
 	}
 
 	@Override
 	public Completable neverCompletable() {
-		return Completable.never();
+		return Completable.never().doOnDispose(neverUnaryDisposals::incrementAndGet);
 	}
 
 	long backpressureRequests() {
@@ -218,6 +219,10 @@ class MathServiceImpl implements MathService {
 
 	boolean timedCancelled() {
 		return timedCancelled.get();
+	}
+
+	long neverUnaryDisposals() {
+		return neverUnaryDisposals.get();
 	}
 
 	static void sleep(long millis) {

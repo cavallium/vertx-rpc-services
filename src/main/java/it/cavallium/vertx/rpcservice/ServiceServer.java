@@ -1,6 +1,7 @@
 package it.cavallium.vertx.rpcservice;
 
 import static it.cavallium.vertx.rpcservice.ServiceUtils.getMethodEventBusAddress;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
@@ -9,9 +10,11 @@ import io.reactivex.rxjava3.core.Single;
 import io.reactivex.rxjava3.exceptions.MissingBackpressureException;
 import io.reactivex.rxjava3.functions.Action;
 import io.reactivex.rxjava3.functions.Consumer;
+import io.reactivex.rxjava3.subjects.CompletableSubject;
 import io.vertx.core.eventbus.DeliveryOptions;
 import io.vertx.core.Handler;
 import io.vertx.core.eventbus.MessageConsumerOptions;
+import io.vertx.rxjava3.core.Context;
 import io.vertx.rxjava3.core.Vertx;
 import io.vertx.rxjava3.core.eventbus.Message;
 import io.vertx.rxjava3.core.eventbus.MessageConsumer;
@@ -42,10 +45,13 @@ public class ServiceServer<T> implements RxCloseable {
 	private final Vertx vertx;
 	private final boolean localOnly;
 	private final boolean encodeEagerly;
+	private final Context context;
 	private final List<MessageConsumer<ServiceMethodRequest>> consumers;
 	private final Set<ServerStreamState> activeStreams;
+	private volatile boolean closing;
 	private static final ServiceMethodReturnValue<?> EMPTY_RESULT = new ServiceMethodReturnValue<>(null);
 	private static final Object[] NO_ARGUMENTS = new Object[0];
+	private static final RuntimeException CALL_TIMEOUT_EXCEEDED = new CallTimeoutExceeded();
 
 	public ServiceServer(Vertx vertx, T service, Class<? super T> serviceClass) {
 		this(vertx, service, serviceClass, false);
@@ -56,6 +62,7 @@ public class ServiceServer<T> implements RxCloseable {
 		this.localOnly = localOnly;
 		this.encodeEagerly = ServiceUtils.encodesEagerly(vertx, localOnly);
 		this.activeStreams = ConcurrentHashMap.newKeySet();
+		this.context = vertx.getOrCreateContext();
 		ServiceUtils.registerCodecs(vertx);
 
 		var methods = ServiceUtils.serviceMethods(serviceClass);
@@ -91,7 +98,7 @@ public class ServiceServer<T> implements RxCloseable {
 		var parameterTypes = method.getGenericParameterTypes();
 		var arity = ReturnArity.of(method);
 		var streamTimeouts = StreamTimeouts.of(method, method.getAnnotation(ServiceMethod.class), arity);
-		var registrationTimeoutMs = ServiceUtils.getMethodTimeoutSeconds(method) * 1000L;
+		var timeoutMs = ServiceUtils.getMethodTimeoutSeconds(method) * 1000L;
 		return msg -> {
 			Object[] arguments;
 			try {
@@ -109,19 +116,28 @@ public class ServiceServer<T> implements RxCloseable {
 				msg.fail(400, formatError(e));
 				return;
 			}
+			if (arity == ReturnArity.FLOWABLE && closing) {
+				// Before invoking: the stream would be rejected anyway, see openFlowableStream()
+				msg.fail(ServiceUnavailableException.FAILURE_CODE, "Service is closed");
+				return;
+			}
 			try {
 				var result = mh.invokeWithArguments(arguments);
 				if (result == null) {
 					msg.fail(500, "Service method \"" + method + "\" returned null");
 					return;
 				}
+				// Unary work is bounded like the client's wait for it, and disposed when it is exceeded
 				switch (arity) {
 					case COMPLETABLE -> ((Completable) result)
+						.timeout(timeoutMs, MILLISECONDS, Completable.error(CALL_TIMEOUT_EXCEEDED))
 						.subscribe(getEmptyReplyHandler(msg), getErrorHandler(msg));
-					case FLOWABLE -> openFlowableStream(msg, (Flowable<?>) result, registrationTimeoutMs, streamTimeouts);
+					case FLOWABLE -> openFlowableStream(msg, (Flowable<?>) result, timeoutMs, streamTimeouts);
 					case MAYBE -> ((Maybe<?>) result)
+						.timeout(timeoutMs, MILLISECONDS, Maybe.error(CALL_TIMEOUT_EXCEEDED))
 						.subscribe(getReplyHandler(msg), getErrorHandler(msg), getEmptyReplyHandler(msg));
 					case SINGLE -> ((Single<?>) result)
+						.timeout(timeoutMs, MILLISECONDS, Single.error(CALL_TIMEOUT_EXCEEDED))
 						.subscribe(getReplyHandler(msg), getErrorHandler(msg));
 				}
 			} catch (Throwable e) {
@@ -137,6 +153,13 @@ public class ServiceServer<T> implements RxCloseable {
 		var controlAddress = ServiceUtils.newStreamAddress("c.");
 		var state = new ServerStreamState(controlAddress, registrationTimeoutMs, streamTimeouts);
 		activeStreams.add(state);
+		// Added before reading closing, which rxClose() sets before its snapshot: either it sees the stream or the
+		// stream sees closing
+		if (closing) {
+			activeStreams.remove(state);
+			msg.fail(ServiceUnavailableException.FAILURE_CODE, "Service is closed");
+			return;
+		}
 		state.open(source, msg);
 	}
 
@@ -154,7 +177,24 @@ public class ServiceServer<T> implements RxCloseable {
 	}
 
 	private static @NotNull Consumer<Throwable> getErrorHandler(Message<ServiceMethodRequest> msg) {
-		return err -> msg.fail(500, formatError(err));
+		return err -> {
+			if (err == CALL_TIMEOUT_EXCEEDED) {
+				msg.fail(ServiceTimeoutException.FAILURE_CODE, err.getMessage());
+			} else {
+				msg.fail(500, formatError(err));
+			}
+		};
+	}
+
+	/**
+	 * Tells the limit of a unary call from a {@code TimeoutException} of the service method, which is a failure of the
+	 * method like any other.
+	 */
+	private static final class CallTimeoutExceeded extends RuntimeException {
+
+		private CallTimeoutExceeded() {
+			super("Service method exceeded its timeout", null, false, false);
+		}
 	}
 
 	private static @NotNull Action getEmptyReplyHandler(Message<ServiceMethodRequest> msg) {
@@ -167,12 +207,27 @@ public class ServiceServer<T> implements RxCloseable {
 		return sw.toString();
 	}
 
+	/**
+	 * How long a shutdown waits for the registration of a stream whose client has its control address but has not
+	 * registered yet, to answer it with the shutdown error instead of leaving it to fail with {@code NO_HANDLERS}.
+	 */
+	private static final long SHUTDOWN_REGISTRATION_GRACE_MS = 2_000L;
+
+	/**
+	 * Unregisters the service, then terminates its open streams with an error. A stream whose client has not
+	 * registered yet gets the error with its registration, which the close waits for, up to two seconds.
+	 */
 	@Override
 	public Completable rxClose() {
-		return Flowable.fromIterable(List.copyOf(activeStreams))
-			.flatMapCompletable(stream -> stream.closeAsync(true))
-			.andThen(Flowable.fromIterable(consumers)
-				.flatMapCompletable(MessageConsumer::unregister));
+		return Completable.defer(() -> {
+			closing = true;
+			// Unregister first: a stream opened while the consumers are still registered is in the snapshot below.
+			// Behind the requests queued on the consumers' context, which unregistering would discard
+			return Completable.create(queuedRequests -> context.runOnContext(ignored -> queuedRequests.onComplete()))
+				.andThen(Flowable.fromIterable(consumers).flatMapCompletable(MessageConsumer::unregister))
+				.andThen(Completable.defer(() -> Flowable.fromIterable(List.copyOf(activeStreams))
+					.flatMapCompletable(stream -> stream.closeAsync(true))));
+		});
 	}
 
 	private final class ServerStreamState implements Subscriber<Object> {
@@ -196,6 +251,8 @@ public class ServiceServer<T> implements RxCloseable {
 		private int batchingRequestDepth;
 		private volatile long registrationTimerId;
 		private volatile long terminalCloseTimerId;
+		// Completed once a stream that awaited its registration at shutdown can be closed
+		private final CompletableSubject shutdownTerminalSettled = CompletableSubject.create();
 
 		private ServerStreamState(String controlAddress,
 			long registrationTimeoutMs,
@@ -221,10 +278,13 @@ public class ServiceServer<T> implements RxCloseable {
 				.setLocalOnly(localOnly);
 			controlConsumer = vertx.eventBus().consumer(consumerOptions, this::handleControl);
 			controlConsumer.completion().subscribe(() -> {
-				if (closed.get()) {
+				// Terminal already only when a shutdown stored its error while the consumer was registering
+				if (closed.get() || isTerminal()) {
+					close();
 					controlConsumer.unregister().subscribe(() -> {
 					}, ignored -> {
 					});
+					initialMessage.fail(ServiceUnavailableException.FAILURE_CODE, "Flowable stream is closed");
 					return;
 				}
 				try {
@@ -239,7 +299,7 @@ public class ServiceServer<T> implements RxCloseable {
 					initialMessage.fail(500, formatError(err));
 				}
 			}, err -> {
-				activeStreams.remove(this);
+				close();
 				initialMessage.fail(500, formatError(err));
 			});
 		}
@@ -247,7 +307,8 @@ public class ServiceServer<T> implements RxCloseable {
 		private void handleControl(Message<ServiceStreamControl> msg) {
 			var control = msg.body();
 			if (closed.get()) {
-				msg.fail(410, "Flowable stream is closed");
+				// A registration that a shutdown stopped waiting for, or one already queued when the stream closed
+				msg.fail(closing ? ServiceUnavailableException.FAILURE_CODE : 410, "Flowable stream is closed");
 				return;
 			}
 			if (control.cancel()) {
@@ -296,6 +357,7 @@ public class ServiceServer<T> implements RxCloseable {
 			}
 			if (terminalToSend != null) {
 				sendTerminalAndClose(terminalAddress, terminalToSend);
+				shutdownTerminalSettled.onComplete();
 			}
 		}
 
@@ -346,7 +408,8 @@ public class ServiceServer<T> implements RxCloseable {
 				subscription.cancel();
 				return;
 			}
-			if (closed.get()) {
+			// Terminal already when a shutdown stored its error before the source was subscribed
+			if (closed.get() || isTerminal()) {
 				subscription.cancel();
 				return;
 			}
@@ -396,7 +459,6 @@ public class ServiceServer<T> implements RxCloseable {
 			}
 			if (failure != null) {
 				failStream(failure);
-				return;
 			}
 		}
 
@@ -450,7 +512,7 @@ public class ServiceServer<T> implements RxCloseable {
 		}
 
 		private void flushPendingItemsLocked() {
-			if (pendingItems == null || pendingItems.isEmpty() || responseAddress == null) {
+			if (pendingItems == null) {
 				return;
 			}
 			var items = pendingItems;
@@ -496,9 +558,6 @@ public class ServiceServer<T> implements RxCloseable {
 				return;
 			}
 			synchronized (terminalLock) {
-				if (batchingRequestThread != Thread.currentThread() || batchingRequestDepth <= 0) {
-					return;
-				}
 				batchingRequestDepth--;
 				if (batchingRequestDepth == 0) {
 					flushPendingItemsLocked();
@@ -585,6 +644,14 @@ public class ServiceServer<T> implements RxCloseable {
 		}
 
 		private Completable closeAsync(boolean notifyClient) {
+			if (notifyClient && storeShutdownTerminalUntilRegistered()) {
+				// Closing now would make the registration fail with NO_HANDLERS
+				var registrationGrace = Math.min(registrationTimeoutMs, SHUTDOWN_REGISTRATION_GRACE_MS);
+				return shutdownTerminalSettled
+					.timeout(registrationGrace, MILLISECONDS)
+					.onErrorComplete()
+					.andThen(Completable.defer(() -> closeAsync(false)));
+			}
 			if (notifyClient) {
 				sendShutdownTerminal();
 			}
@@ -595,6 +662,33 @@ public class ServiceServer<T> implements RxCloseable {
 			return Completable.complete();
 		}
 
+		/**
+		 * Stores the shutdown error for a stream whose client has not registered yet, unless it already has its own
+		 * terminal waiting. Returns whether the stream awaits its registration.
+		 */
+		private boolean storeShutdownTerminalUntilRegistered() {
+			boolean stored;
+			synchronized (terminalLock) {
+				if (closed.get() || responseAddress != null) {
+					return false;
+				}
+				stored = !terminal;
+				if (stored) {
+					terminal = true;
+					pendingTerminal = ServiceStreamMessage.error(ServiceUnavailableException.FAILURE_CODE,
+						"Flowable stream closed by service shutdown");
+				}
+			}
+			if (stored) {
+				stopClock();
+				var subscription = upstream.get();
+				if (subscription != null) {
+					subscription.cancel();
+				}
+			}
+			return true;
+		}
+
 		private void sendShutdownTerminal() {
 			synchronized (terminalLock) {
 				if (closed.get() || terminal || responseAddress == null) {
@@ -603,7 +697,8 @@ public class ServiceServer<T> implements RxCloseable {
 				terminal = true;
 				flushPendingItemsLocked();
 				sendStreamMessageLocked(responseAddress,
-					ServiceStreamMessage.error(500, "Flowable stream closed by service shutdown"));
+					ServiceStreamMessage.error(ServiceUnavailableException.FAILURE_CODE,
+						"Flowable stream closed by service shutdown"));
 			}
 		}
 
@@ -616,15 +711,13 @@ public class ServiceServer<T> implements RxCloseable {
 			clearTerminalCloseTimeout();
 			synchronized (terminalLock) {
 				pendingItems = null;
-				batchingRequestThread = null;
-				batchingRequestFirstItemSent = false;
-				batchingRequestDepth = 0;
 			}
 			var subscription = upstream.getAndSet(null);
 			if (subscription != null) {
 				subscription.cancel();
 			}
 			activeStreams.remove(this);
+			shutdownTerminalSettled.onComplete();
 			return controlConsumer;
 		}
 	}

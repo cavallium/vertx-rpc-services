@@ -11,6 +11,7 @@ import io.vertx.core.VerticleBase;
 import io.vertx.core.VertxOptions;
 import io.vertx.core.eventbus.DeliveryContext;
 import io.vertx.core.eventbus.Message;
+import io.vertx.core.eventbus.ReplyFailure;
 import io.vertx.core.metrics.MetricsOptions;
 import io.vertx.core.spi.metrics.EventBusMetrics;
 import io.vertx.core.spi.metrics.VertxMetrics;
@@ -22,10 +23,12 @@ import it.cavallium.vertx.rpcservice.ServiceMethod;
 import it.cavallium.vertx.rpcservice.ServiceServer;
 import it.cavallium.vertx.rpcservice.ServiceTimeoutException;
 import it.cavallium.vertx.rpcservice.ServiceTimeoutException.Kind;
+import it.cavallium.vertx.rpcservice.ServiceUnavailableException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -173,11 +176,92 @@ public class ServiceFlowableTest {
 
 			never.awaitDone(5, TimeUnit.SECONDS)
 				.assertNoValues()
-				.assertError(err -> err instanceof RemoteServiceException
+				.assertError(err -> err instanceof ServiceUnavailableException unavailable
+					&& unavailable.getFailureCode() == 503
 					&& err.getMessage().contains("Flowable stream closed by service shutdown"));
 			waitUntil(fixture.service::neverFlowableCancelled);
 		} finally {
 			fixture.close();
+		}
+	}
+
+	@Test
+	@Timeout(10)
+	public void serverCloseAnswersARegistrationStillInFlightWithServiceUnavailable() {
+		try (var fixture = new RpcFixture()) {
+			var registration = holdFirstRegistration(fixture.vertx);
+			var never = fixture.client.calculateNeverFlowable().test();
+			var held = registration.orTimeout(5, TimeUnit.SECONDS).join();
+
+			var close = fixture.server.rxClose().test();
+			waitUntil(fixture.service::neverFlowableCancelled);
+			close.assertNotComplete();
+			held.release();
+
+			never.awaitDone(5, TimeUnit.SECONDS)
+				.assertNoValues()
+				.assertError(err -> err instanceof ServiceUnavailableException
+					&& err.getMessage().contains("Flowable stream closed by service shutdown"));
+			close.awaitDone(5, TimeUnit.SECONDS).assertComplete();
+		}
+	}
+
+	@Test
+	@Timeout(10)
+	public void serverCloseWaitsOnlyBrieflyForARegistrationThatNeverArrives() {
+		try (var fixture = new RpcFixture()) {
+			var registration = holdFirstRegistration(fixture.vertx);
+			fixture.client.calculateNeverFlowable().test();
+			registration.orTimeout(5, TimeUnit.SECONDS).join();
+
+			var started = System.nanoTime();
+			fixture.closeServer();
+			var elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+			Assertions.assertTrue(elapsedMillis < 5_000L, "close took " + elapsedMillis + " ms");
+			Assertions.assertTrue(fixture.service.neverFlowableCancelled());
+		}
+	}
+
+	/** Holds the first stream registration on the sending side, before the event bus looks up its handler. */
+	private static CompletableFuture<HeldDelivery> holdFirstRegistration(Vertx vertx) {
+		var held = new CompletableFuture<HeldDelivery>();
+		vertx.getDelegate().eventBus().addOutboundInterceptor(delivery -> {
+			var body = delivery.message().body();
+			if (body != null && STREAM_CONTROL_CLASS.equals(body.getClass().getName()) && !held.isDone()) {
+				held.complete(new HeldDelivery(delivery, io.vertx.core.Vertx.currentContext()));
+			} else {
+				delivery.next();
+			}
+		});
+		return held;
+	}
+
+	private static final String STREAM_CONTROL_CLASS = "it.cavallium.vertx.rpcservice.ServiceStreamControl";
+
+	private record HeldDelivery(DeliveryContext<Object> delivery, io.vertx.core.Context context) {
+
+		private void release() {
+			context.runOnContext(ignored -> delivery.next());
+		}
+	}
+
+	@Test
+	public void serverCloseTerminatesStreamsOpenedAfterItWasAssembled() {
+		var fixture = new RpcFixture();
+		try {
+			var close = fixture.server.rxClose();
+			var never = fixture.client.calculateNeverFlowable().test(0L);
+			waitUntil(fixture.service::neverFlowableSubscribed);
+
+			close.blockingAwait();
+
+			never.awaitDone(5, TimeUnit.SECONDS)
+				.assertError(err -> err instanceof ServiceUnavailableException
+					&& err.getMessage().contains("Flowable stream closed by service shutdown"));
+			waitUntil(fixture.service::neverFlowableCancelled);
+			Assertions.assertDoesNotThrow(() -> fixture.server.rxClose().blockingAwait());
+		} finally {
+			fixture.vertx.close().blockingAwait();
 		}
 	}
 
@@ -469,13 +553,20 @@ public class ServiceFlowableTest {
 
 	@Test
 	@Timeout(10)
-	public void unaryTimeoutsAreUnchanged() {
+	public void unaryTimeoutsFailTheCallAndDisposeTheServiceWork() {
 		try (var fixture = new RpcFixture()) {
 			var single = fixture.client.neverSingle().test();
 			var completable = fixture.client.neverCompletable().test();
-			single.awaitDone(5, TimeUnit.SECONDS).assertError(err -> err.getClass() == RemoteServiceException.class);
-			completable.awaitDone(5, TimeUnit.SECONDS).assertError(err -> err.getClass() == RemoteServiceException.class);
+			single.awaitDone(5, TimeUnit.SECONDS).assertError(ServiceFlowableTest::isCallTimeout);
+			completable.awaitDone(5, TimeUnit.SECONDS).assertError(ServiceFlowableTest::isCallTimeout);
+			// The service stops waiting too
+			waitUntil(() -> fixture.service.neverUnaryDisposals() == 2L);
 		}
+	}
+
+	private static boolean isCallTimeout(Throwable err) {
+		return err.getClass() == RemoteServiceException.class
+			&& ((RemoteServiceException) err).getFailureType() == ReplyFailure.TIMEOUT;
 	}
 
 	@Test
@@ -493,7 +584,8 @@ public class ServiceFlowableTest {
 
 	private static void assertStreamTimeout(TestSubscriber<?> subscriber, Kind kind) {
 		subscriber.awaitDone(5, TimeUnit.SECONDS)
-			.assertError(err -> err instanceof ServiceTimeoutException timeout && timeout.getKind() == kind);
+			.assertError(err -> err instanceof ServiceTimeoutException timeout && timeout.getKind() == kind
+				&& err.getMessage().startsWith("Remote service error (code 504): "));
 	}
 
 	private static void assertClientDetectedTimeout(TestSubscriber<?> subscriber,

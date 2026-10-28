@@ -7,6 +7,7 @@ import io.reactivex.rxjava3.core.Single;
 import io.vertx.core.eventbus.DeliveryOptions;
 import io.vertx.core.eventbus.MessageConsumerOptions;
 import io.vertx.core.eventbus.ReplyException;
+import io.vertx.core.eventbus.ReplyFailure;
 import io.vertx.rxjava3.core.Vertx;
 import io.vertx.rxjava3.core.eventbus.Message;
 import io.vertx.rxjava3.core.eventbus.MessageConsumer;
@@ -33,6 +34,8 @@ import org.reactivestreams.Subscription;
 
 public class ServiceClient<T> {
 
+	// How Vert.x answers a request that reached a consumer it could not deliver to, see mapReplyException
+	private static final String DISCARDED_REQUEST_PREFIX = "Discarded the request";
 	private static final long FLOWABLE_REMOTE_WINDOW = 128L;
 
 	private final Vertx vertx;
@@ -85,6 +88,20 @@ public class ServiceClient<T> {
 
 	private static Throwable mapReplyException(Throwable err) {
 		if (err instanceof ReplyException re) {
+			if (re.failureType() == ReplyFailure.RECIPIENT_FAILURE
+				&& re.failureCode() == ServiceUnavailableException.FAILURE_CODE) {
+				return new ServiceUnavailableException(re.getMessage());
+			}
+			if (re.failureType() == ReplyFailure.RECIPIENT_FAILURE
+				&& re.failureCode() == ServiceTimeoutException.FAILURE_CODE) {
+				// The service's timer has the limit of the client's and can answer first: the caller sees one timeout
+				return new RemoteServiceException(new ReplyException(ReplyFailure.TIMEOUT, re.getMessage()));
+			}
+			if (re.failureType() == ReplyFailure.TIMEOUT
+				&& String.valueOf(re.getMessage()).startsWith(DISCARDED_REQUEST_PREFIX)) {
+				// A consumer that was unregistering or full refused it at once: no time passed and the method never ran
+				return new ServiceUnavailableException(re.getMessage());
+			}
 			return new RemoteServiceException(re);
 		}
 		return err;
@@ -366,7 +383,10 @@ public class ServiceClient<T> {
 					}
 				}
 			}
-			return new RemoteServiceException(body.failureCode(), body.errorMessage(), null);
+			if (body.failureCode() == ServiceUnavailableException.FAILURE_CODE) {
+				return new ServiceUnavailableException(body.errorMessage());
+			}
+			return new RemoteServiceException(body.failureCode(), body.errorMessage());
 		}
 
 		private ServiceTimeoutException timeoutError(Kind kind, boolean detectedByService) {

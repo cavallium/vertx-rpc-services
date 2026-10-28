@@ -11,6 +11,7 @@ public @interface ServiceMethod {
     /**
      * Request timeout, in seconds; must be at least 1.
      * <p>For {@code Single}, {@code Maybe} and {@code Completable} methods: the maximum time from subscription to the result.
+     * The service disposes the method's result after the same time.
      * <p>For {@code Flowable} methods: the maximum time of each exchange of the stream protocol (opening the stream,
      * every demand or cancellation message) and the time the service waits for the client to attach to a freshly
      * opened stream. It does not limit how long a stream runs or stays silent; see

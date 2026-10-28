@@ -1,6 +1,10 @@
 package it.cavallium.vertx.rpcservice.service;
 
 import io.reactivex.rxjava3.core.Single;
+import io.vertx.core.DeploymentOptions;
+import io.vertx.core.Future;
+import io.vertx.core.ThreadingModel;
+import io.vertx.core.VerticleBase;
 import io.vertx.core.eventbus.ReplyException;
 import io.vertx.core.eventbus.ReplyFailure;
 import io.vertx.rxjava3.core.Vertx;
@@ -15,10 +19,13 @@ import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 public class TestService {
 
@@ -109,11 +116,18 @@ public class TestService {
 
 	@Test
 	public void reportsTimeouts() {
-		withClient(wire(), client -> {
-			var error = Assertions.assertThrows(RemoteServiceException.class, () -> client.neverSingle().blockingGet());
+		var vertx = Vertx.vertx();
+		try {
+			// Never replies; a ServiceServer would fail the call itself once the timeout is exceeded
+			vertx.eventBus().consumer("t_service_Unserved#value", ignored -> {
+			}).completion().blockingAwait();
+			var client = new ServiceClient<>(vertx, Unserved.class).getInstance();
+			var error = Assertions.assertThrows(RemoteServiceException.class, () -> client.value().blockingGet());
 			Assertions.assertEquals(ReplyFailure.TIMEOUT, error.getFailureType());
 			Assertions.assertEquals(-1, error.getFailureCode());
-		});
+		} finally {
+			vertx.close().blockingAwait();
+		}
 	}
 
 	@Test
@@ -123,6 +137,59 @@ public class TestService {
 			Assertions.assertDoesNotThrow(client::hashCode);
 			Assertions.assertDoesNotThrow(client::toString);
 		});
+	}
+
+	@Test
+	@Timeout(15)
+	@SuppressWarnings("deprecation")
+	public void refusesToCloseBlockingOnItsOwnWorkerOrVirtualThreadContext() throws Exception {
+		for (var threadingModel : List.of(ThreadingModel.WORKER, ThreadingModel.VIRTUAL_THREAD)) {
+			var rxVertx = Vertx.vertx();
+			try {
+				var server = new CompletableFuture<ServiceServer<MathServiceImpl>>();
+				var failure = new CompletableFuture<Throwable>();
+				rxVertx.deployVerticle(new VerticleBase() {
+					@Override
+					public Future<?> start() {
+						var ownServer = new ServiceServer<>(rxVertx, new MathServiceImpl(), MathService.class);
+						server.complete(ownServer);
+						try {
+							ownServer.close();
+							failure.complete(null);
+						} catch (Throwable e) {
+							failure.complete(e);
+						}
+						return Future.succeededFuture();
+					}
+				}, new DeploymentOptions().setThreadingModel(threadingModel)).subscribe();
+				Assertions.assertInstanceOf(IllegalStateException.class, failure.get(5, TimeUnit.SECONDS));
+				Assertions.assertDoesNotThrow(() -> server.join().close());
+			} finally {
+				rxVertx.close().blockingAwait();
+			}
+		}
+	}
+
+	@Test
+	@SuppressWarnings("deprecation")
+	public void refusesToCloseBlockingOnAnEventLoop() throws Exception {
+		var vertx = Vertx.vertx();
+		try {
+			var server = new ServiceServer<>(vertx, new MathServiceImpl(), MathService.class);
+			var failure = new CompletableFuture<Throwable>();
+			vertx.runOnContext(ignored -> {
+				try {
+					server.close();
+					failure.complete(null);
+				} catch (Throwable e) {
+					failure.complete(e);
+				}
+			});
+			Assertions.assertInstanceOf(IllegalStateException.class, failure.get(5, TimeUnit.SECONDS));
+			Assertions.assertDoesNotThrow(() -> server.close());
+		} finally {
+			vertx.close().blockingAwait();
+		}
 	}
 
 	@Test
@@ -155,7 +222,7 @@ public class TestService {
 	@ServiceClass
 	public interface Unserved {
 
-		@ServiceMethod
+		@ServiceMethod(timeout = 1)
 		Single<Integer> value();
 	}
 
