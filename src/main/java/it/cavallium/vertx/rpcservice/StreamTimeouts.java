@@ -53,7 +53,6 @@ record StreamTimeouts(long firstSignalMillis, long idleMillis, long streamMillis
 		private volatile boolean delivering;
 		private volatile boolean stopped;
 		private volatile long timerId = -1L;
-		// Only accessed by check(), which always runs on one context
 
 		Clock(Vertx vertx, StreamTimeouts timeouts, LongSupplier demand, Consumer<Kind> onTimeout) {
 			this.vertx = vertx;
@@ -108,6 +107,13 @@ record StreamTimeouts(long firstSignalMillis, long idleMillis, long streamMillis
 			delivering = false;
 		}
 
+		/**
+		 * Whether the stream limit has passed, which {@link #check()} leaves to the end of a delivery.
+		 */
+		boolean streamExpired() {
+			return streamNanos > 0L && System.nanoTime() - startNanos >= streamNanos;
+		}
+
 		void stop() {
 			stopped = true;
 			var id = timerId;
@@ -121,8 +127,10 @@ record StreamTimeouts(long firstSignalMillis, long idleMillis, long streamMillis
 				return;
 			}
 			if (delivering) {
-				// A virtual thread can suspend onNext and run this timer meanwhile: never fire inside onNext
-				arm(shortestNanos);
+				// A virtual thread can suspend onNext and run this timer meanwhile: never fire inside onNext. The stream
+				// deadline is absolute, so wake up for it, and if it has passed the end of the delivery fires it
+				var streamRemaining = streamNanos > 0L ? streamNanos - (System.nanoTime() - startNanos) : 0L;
+				arm(streamRemaining > 0L ? Math.min(shortestNanos, streamRemaining) : shortestNanos);
 				return;
 			}
 			var now = System.nanoTime();

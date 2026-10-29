@@ -1,6 +1,7 @@
 package it.cavallium.vertx.rpcservice.service;
 
 import io.reactivex.rxjava3.core.Flowable;
+import io.reactivex.rxjava3.core.FlowableSubscriber;
 import io.reactivex.rxjava3.core.Single;
 import io.reactivex.rxjava3.subscribers.TestSubscriber;
 import io.vertx.core.DeploymentOptions;
@@ -30,6 +31,8 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -39,6 +42,7 @@ import java.util.stream.IntStream;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.reactivestreams.Subscription;
 
 public class ServiceFlowableTest {
 
@@ -151,6 +155,105 @@ public class ServiceFlowableTest {
 	}
 
 	@Test
+	@Timeout(10)
+	public void aCancelFromAnotherThreadLeavesTheQueuedMessagesToTheResponseConsumer() throws InterruptedException {
+		var metrics = new CountingEventBusMetrics();
+		try (var fixture = new RpcFixture(metrics)) {
+			var subscription = new AtomicReference<Subscription>();
+			var delivering = new CountDownLatch(1);
+			var release = new CountDownLatch(1);
+			// A worker context: blocking onNext holds back the stream messages, not the event loop acking the cancel
+			fixture.vertx.deployVerticle(new VerticleBase() {
+				@Override
+				public Future<?> start() {
+					fixture.client.calculateRange(0, 1_000).subscribe(new FlowableSubscriber<>() {
+						@Override
+						public void onSubscribe(Subscription s) {
+							subscription.set(s);
+							s.request(Long.MAX_VALUE);
+						}
+
+						@Override
+						public void onNext(Integer item) {
+							delivering.countDown();
+							try {
+								release.await();
+							} catch (InterruptedException e) {
+								Thread.currentThread().interrupt();
+							}
+						}
+
+						@Override
+						public void onError(Throwable err) {
+						}
+
+						@Override
+						public void onComplete() {
+						}
+					});
+					return Future.succeededFuture();
+				}
+			}, new DeploymentOptions().setThreadingModel(ThreadingModel.WORKER)).blockingGet();
+			Assertions.assertTrue(delivering.await(5, TimeUnit.SECONDS));
+			Thread.sleep(200L);
+			subscription.get().cancel();
+			// Long enough for the acknowledgement, which must not unregister the consumer ahead of its messages
+			Thread.sleep(300L);
+			release.countDown();
+			waitUntil(() -> metrics.streamResponseSettlements() >= 2 && metrics.open("r.") == 0);
+			Assertions.assertEquals(0, metrics.streamResponseDiscards());
+		}
+	}
+
+	@Test
+	@Timeout(10)
+	public void aCancelDuringASuspendedOnNextLeavesTheQueuedMessagesToTheResponseConsumer() throws InterruptedException {
+		var metrics = new CountingEventBusMetrics();
+		try (var fixture = new RpcFixture(metrics)) {
+			var subscription = new AtomicReference<Subscription>();
+			var delivering = new CountDownLatch(1);
+			var delivered = new CountDownLatch(1);
+			fixture.vertx.deployVerticle(new VerticleBase() {
+				@Override
+				public Future<?> start() {
+					fixture.client.timedRange(100, 0, 1).subscribe(new FlowableSubscriber<>() {
+						@Override
+						public void onSubscribe(Subscription s) {
+							subscription.set(s);
+							s.request(Long.MAX_VALUE);
+						}
+
+						@Override
+						public void onNext(Integer item) {
+							delivering.countDown();
+							vertx.timer(800L).await();
+							delivered.countDown();
+						}
+
+						@Override
+						public void onError(Throwable err) {
+						}
+
+						@Override
+						public void onComplete() {
+						}
+					});
+					return Future.succeededFuture();
+				}
+			}, new DeploymentOptions().setThreadingModel(ThreadingModel.VIRTUAL_THREAD)).blockingGet();
+			Assertions.assertTrue(delivering.await(5, TimeUnit.SECONDS));
+			// The acknowledgement arrives while onNext is suspended, with the other items queued behind it
+			Thread.sleep(200L);
+			subscription.get().cancel();
+			Assertions.assertTrue(delivered.await(5, TimeUnit.SECONDS));
+			waitUntil(() -> metrics.open("r.") == 0);
+			Thread.sleep(100L);
+			Assertions.assertEquals(0, metrics.streamResponseDiscards());
+			Assertions.assertTrue(metrics.streamResponseDeliveries() > 1, "no items were queued behind the delivery");
+		}
+	}
+
+	@Test
 	public void invalidRequestFailsAndCancelsRemoteSubscription() {
 		try (var fixture = new RpcFixture()) {
 			var never = fixture.client.calculateNeverFlowable().test(0L);
@@ -160,6 +263,150 @@ public class ServiceFlowableTest {
 				.assertNoValues()
 				.assertError(IllegalArgumentException.class);
 			waitUntil(fixture.service::neverFlowableCancelled);
+		}
+	}
+
+	@Test
+	@Timeout(10)
+	public void subscribingFromAnotherVertxSignalsOnTheClientsContext() throws InterruptedException {
+		var otherVertx = Vertx.vertx();
+		try (var fixture = new RpcFixture()) {
+			var nextThread = new AtomicReference<Thread>();
+			var nextOwner = new AtomicReference<io.vertx.core.Vertx>();
+			var errorThread = new AtomicReference<Thread>();
+			var error = new AtomicReference<Throwable>();
+			var subscription = new AtomicReference<Subscription>();
+			var delivering = new CountDownLatch(1);
+			var terminated = new CountDownLatch(1);
+			otherVertx.getOrCreateContext().runOnContext(ignored ->
+				fixture.client.calculateRange(0, 3).subscribe(new FlowableSubscriber<>() {
+					@Override
+					public void onSubscribe(Subscription s) {
+						subscription.set(s);
+						s.request(1L);
+					}
+
+					@Override
+					public void onNext(Integer item) {
+						nextThread.set(Thread.currentThread());
+						nextOwner.set(io.vertx.core.Vertx.currentContext().owner());
+						delivering.countDown();
+					}
+
+					@Override
+					public void onError(Throwable err) {
+						errorThread.set(Thread.currentThread());
+						error.set(err);
+						terminated.countDown();
+					}
+
+					@Override
+					public void onComplete() {
+						terminated.countDown();
+					}
+				}));
+			Assertions.assertTrue(delivering.await(5, TimeUnit.SECONDS));
+			Assertions.assertSame(fixture.vertx.getDelegate(), nextOwner.get());
+			// An error from outside the stream must be signalled on the thread that delivers the items
+			subscription.get().request(-1L);
+			Assertions.assertTrue(terminated.await(5, TimeUnit.SECONDS));
+			Assertions.assertInstanceOf(IllegalArgumentException.class, error.get());
+			Assertions.assertSame(nextThread.get(), errorThread.get());
+		} finally {
+			otherVertx.close().blockingAwait();
+		}
+	}
+
+	@Test
+	@Timeout(10)
+	public void errorsFromOtherThreadsAreNotSignalledDuringOnNext() throws InterruptedException {
+		try (var fixture = new RpcFixture()) {
+			var inOnNext = new AtomicBoolean();
+			var errorDuringOnNext = new AtomicBoolean();
+			var error = new AtomicReference<Throwable>();
+			var subscription = new AtomicReference<Subscription>();
+			var delivering = new CountDownLatch(1);
+			var terminated = new CountDownLatch(1);
+			// A FlowableSubscriber is not wrapped in a StrictSubscriber, which would serialize the signals itself
+			fixture.client.calculateRange(0, 3).subscribe(new FlowableSubscriber<>() {
+				@Override
+				public void onSubscribe(Subscription s) {
+					subscription.set(s);
+					s.request(1L);
+				}
+
+				@Override
+				public void onNext(Integer item) {
+					inOnNext.set(true);
+					delivering.countDown();
+					MathServiceImpl.sleep(300L);
+					inOnNext.set(false);
+				}
+
+				@Override
+				public void onError(Throwable err) {
+					errorDuringOnNext.set(inOnNext.get());
+					error.set(err);
+					terminated.countDown();
+				}
+
+				@Override
+				public void onComplete() {
+					terminated.countDown();
+				}
+			});
+			Assertions.assertTrue(delivering.await(5, TimeUnit.SECONDS));
+			subscription.get().request(-1L);
+			Assertions.assertTrue(terminated.await(5, TimeUnit.SECONDS));
+			Assertions.assertInstanceOf(IllegalArgumentException.class, error.get());
+			Assertions.assertFalse(errorDuringOnNext.get(), "onError was called while onNext was running");
+		}
+	}
+
+	@Test
+	@Timeout(60)
+	public void demandRequestedFromAnotherThreadDuringDeliveriesIsNeverOverRequested() throws InterruptedException {
+		var requester = Executors.newSingleThreadExecutor();
+		try (var fixture = new RpcFixture()) {
+			// Each request(1) races the next delivery; the subscriber's demand keeps dropping to zero, which is
+			// when an item asked for by an over-counted remote demand would arrive and fail the stream
+			var items = 1_000_000;
+			var initialDemand = 8;
+			var received = new AtomicInteger();
+			var error = new AtomicReference<Throwable>();
+			var terminated = new CountDownLatch(1);
+			fixture.client.calculateRange(0, items).subscribe(new FlowableSubscriber<>() {
+				private Subscription subscription;
+
+				@Override
+				public void onSubscribe(Subscription s) {
+					subscription = s;
+					s.request(initialDemand);
+				}
+
+				@Override
+				public void onNext(Integer item) {
+					if (received.incrementAndGet() <= items - initialDemand) {
+						requester.execute(() -> subscription.request(1L));
+					}
+				}
+
+				@Override
+				public void onError(Throwable err) {
+					error.set(err);
+					terminated.countDown();
+				}
+
+				@Override
+				public void onComplete() {
+					terminated.countDown();
+				}
+			});
+			Assertions.assertTrue(terminated.await(50, TimeUnit.SECONDS));
+			Assertions.assertNull(error.get(), () -> "stream failed after " + received.get() + " items: " + error.get());
+			Assertions.assertEquals(items, received.get());
+		} finally {
+			requester.shutdownNow();
 		}
 	}
 

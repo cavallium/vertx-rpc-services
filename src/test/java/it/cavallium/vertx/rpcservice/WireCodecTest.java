@@ -5,7 +5,9 @@ import io.reactivex.rxjava3.core.Single;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.eventbus.MessageCodec;
 import io.vertx.core.json.Json;
+import io.vertx.core.json.JsonObject;
 import io.vertx.rxjava3.core.Vertx;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HexFormat;
@@ -13,6 +15,7 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.Assertions;
@@ -129,6 +132,24 @@ public class WireCodecTest {
 			} finally {
 				other.close().blockingAwait();
 			}
+		} finally {
+			vertx.close().blockingAwait();
+		}
+	}
+
+	@Test
+	public void failsAStreamWhoseControlAddressCannotBeDecoded() {
+		var vertx = Vertx.vertx();
+		try {
+			WireCodecs.install(vertx);
+			// A service that answers the stream request with something other than a string
+			vertx.eventBus().<ServiceMethodRequest>consumer("t_service_BytesService#bytesFlowable",
+				msg -> msg.reply(new ServiceMethodReturnValue<>(new JsonObject().put("not", "an address"))));
+			new ServiceClient<>(vertx, BytesService.class).getInstance()
+				.bytesFlowable("00")
+				.test()
+				.awaitDone(5, TimeUnit.SECONDS)
+				.assertError(UncheckedIOException.class);
 		} finally {
 			vertx.close().blockingAwait();
 		}

@@ -1,13 +1,12 @@
 package it.cavallium.vertx.rpcservice;
 
-import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
-import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Single;
 import io.vertx.core.eventbus.DeliveryOptions;
 import io.vertx.core.eventbus.MessageConsumerOptions;
 import io.vertx.core.eventbus.ReplyException;
 import io.vertx.core.eventbus.ReplyFailure;
+import io.vertx.rxjava3.core.Context;
 import io.vertx.rxjava3.core.Vertx;
 import io.vertx.rxjava3.core.eventbus.Message;
 import io.vertx.rxjava3.core.eventbus.MessageConsumer;
@@ -37,6 +36,8 @@ public class ServiceClient<T> {
 	// How Vert.x answers a request that reached a consumer it could not deliver to, see mapReplyException
 	private static final String DISCARDED_REQUEST_PREFIX = "Discarded the request";
 	private static final long FLOWABLE_REMOTE_WINDOW = 128L;
+	// Marks the local message that queues a failed demand on the response consumer, behind what it already received
+	private static final String DEMAND_FAILURE_HEADER = "rpc-demand-failure";
 
 	private final Vertx vertx;
 	private final boolean localOnly;
@@ -216,13 +217,20 @@ public class ServiceClient<T> {
 		private final AtomicLong requested;
 		private final AtomicLong remoteOutstanding;
 		private final AtomicInteger drainWip;
-		private final AtomicBoolean opening;
 		private final AtomicBoolean cancelled;
 		private final AtomicBoolean terminated;
 		private final AtomicBoolean cancelSent;
 		private final AtomicBoolean responseAddressSent;
 		private final AtomicReference<String> controlAddress;
+		private final AtomicReference<Throwable> demandFailure;
+		private final AtomicBoolean demandFailureQueued;
 		private volatile MessageConsumer<ServiceStreamMessage> responseConsumer;
+		private volatile Context context;
+		// Confined to the context: an error from outside waits for the delivery in progress, which a virtual thread
+		// can suspend while the context runs other tasks
+		private boolean delivering;
+		private Throwable deferredError;
+		private boolean unregisterAfterDelivery;
 
 		private RemoteFlowableSubscription(Subscriber<? super R> downstream,
 			String address,
@@ -240,12 +248,13 @@ public class ServiceClient<T> {
 			this.requested = new AtomicLong();
 			this.remoteOutstanding = new AtomicLong();
 			this.drainWip = new AtomicInteger();
-			this.opening = new AtomicBoolean();
 			this.cancelled = new AtomicBoolean();
 			this.terminated = new AtomicBoolean();
 			this.cancelSent = new AtomicBoolean();
 			this.responseAddressSent = new AtomicBoolean();
 			this.controlAddress = new AtomicReference<>();
+			this.demandFailure = new AtomicReference<>();
+			this.demandFailureQueued = new AtomicBoolean();
 			this.clock = streamTimeouts == null
 				? null
 				: new StreamTimeouts.Clock(vertx, streamTimeouts, () -> requested.get(), this::onTimeout);
@@ -254,7 +263,7 @@ public class ServiceClient<T> {
 		@Override
 		public void request(long n) {
 			if (n <= 0L) {
-				terminateWithError(new IllegalArgumentException("Flowable request amount must be positive"), true);
+				terminateFromOutside(new IllegalArgumentException("Flowable request amount must be positive"));
 				return;
 			}
 			StreamTimeouts.Clock.addDemand(requested, n, clock);
@@ -271,22 +280,26 @@ public class ServiceClient<T> {
 		}
 
 		private void open() {
-			if (!opening.compareAndSet(false, true) || cancelled.get()) {
+			if (cancelled.get()) {
 				return;
 			}
 			// The response consumer and the clock timer must share a context, so that a timeout is serialized with
-			// the onNext calls and the time spent inside them is not counted
-			if (Vertx.currentContext() != null) {
+			// the onNext calls and the time spent inside them is not counted. It must belong to the client's Vertx:
+			// the event bus and the timers would otherwise run on a new context of it, not on the current one
+			var ctx = vertx.getOrCreateContext();
+			var current = Vertx.currentContext();
+			if (current != null && current.getDelegate() == ctx.getDelegate()) {
 				openOnContext();
 			} else {
-				vertx.getOrCreateContext().runOnContext(ignored -> openOnContext());
+				ctx.runOnContext(ignored -> openOnContext());
 			}
 		}
 
 		private void openOnContext() {
-			if (cancelled.get() || terminated.get()) {
+			if (cancelled.get()) {
 				return;
 			}
+			context = Vertx.currentContext();
 			var consumerOptions = new MessageConsumerOptions()
 				.setAddress(responseAddress)
 				.setLocalOnly(localOnly);
@@ -299,7 +312,7 @@ public class ServiceClient<T> {
 		}
 
 		private void openRemoteStream() {
-			if (cancelled.get() || terminated.get()) {
+			if (cancelled.get()) {
 				unregisterResponseConsumer();
 				return;
 			}
@@ -307,26 +320,60 @@ public class ServiceClient<T> {
 				.<ServiceMethodReturnValue<?>>request(address, request, deliveryOptions)
 				.onErrorResumeNext(ServiceClient::mapReplyExceptionSingle)
 				.subscribe(msg -> {
-					var value = ServiceUtils.fromWire(msg.body().value(), String.class);
+					Object value;
+					try {
+						value = ServiceUtils.fromWire(msg.body().value(), String.class);
+					} catch (RuntimeException decodeFailure) {
+						terminateWithError(decodeFailure, false);
+						return;
+					}
 					if (!(value instanceof String streamControlAddress) || streamControlAddress.isBlank()) {
 						terminateWithError(new IllegalStateException("Remote Flowable stream did not return a control address"), false);
 						return;
 					}
 					controlAddress.set(streamControlAddress);
-					if (cancelled.get() || terminated.get()) {
-						if (cancelled.get()) {
-							settleCancellation();
-						} else {
-							unregisterResponseConsumer();
-						}
+					if (cancelled.get()) {
+						settleCancellation();
 						return;
 					}
 					drainRemoteDemand();
 				}, err -> terminateWithError(err, false));
 		}
 
-		@SuppressWarnings("unchecked")
 		private void handleStreamMessage(Message<ServiceStreamMessage> message) {
+			delivering = true;
+			try {
+				deliver(message);
+			} finally {
+				delivering = false;
+				if (unregisterAfterDelivery) {
+					unregisterAfterDelivery = false;
+					// Behind the messages still queued, which a cancelled stream drops without suspending
+					context.runOnContext(unused -> unregisterResponseConsumer());
+				}
+				var err = deferredError;
+				deferredError = null;
+				if (err == null && clock != null && clock.streamExpired()) {
+					err = timeoutError(Kind.STREAM, false);
+				}
+				if (err != null) {
+					terminateWithError(err, true);
+				}
+			}
+		}
+
+		@SuppressWarnings("unchecked")
+		private void deliver(Message<ServiceStreamMessage> message) {
+			if (message.headers().contains(DEMAND_FAILURE_HEADER)) {
+				// The last message this consumer can receive: an unregistration put off for it can happen now
+				demandFailureQueued.set(false);
+				if (cancelled.get() || terminated.get()) {
+					unregisterResponseConsumer();
+				} else {
+					terminateWithError(demandFailure.get(), true);
+				}
+				return;
+			}
 			if (cancelled.get() || terminated.get()) {
 				return;
 			}
@@ -353,7 +400,8 @@ public class ServiceClient<T> {
 						clock.delivering();
 					}
 					for (var value : values) {
-						if (!handleNextValue(value)) {
+						// An expired stream limit fails the stream as soon as this delivery ends
+						if (!handleNextValue(value) || (clock != null && clock.streamExpired())) {
 							return;
 						}
 					}
@@ -409,7 +457,9 @@ public class ServiceClient<T> {
 
 		@SuppressWarnings("unchecked")
 		private boolean handleNextValue(Object encodedValue) {
-			if (!ServiceUtils.tryTakeOne(remoteOutstanding) || !ServiceUtils.tryTakeOne(requested)) {
+			// Taking from requested first means a concurrent drain never sees the item gone from remoteOutstanding
+			// while it is still counted in requested, which would make it ask the service for one item too many
+			if (!ServiceUtils.tryTakeOne(requested) || !ServiceUtils.tryTakeOne(remoteOutstanding)) {
 				terminateWithError(new IllegalStateException("Remote Flowable emitted more items than requested"), true);
 				return false;
 			}
@@ -454,39 +504,48 @@ public class ServiceClient<T> {
 				if (demand <= 0L) {
 					// Registering inside the serialized drain orders it before any later demand message, which
 					// carries no response address and would be rejected by the service if it arrived first
-					sendRegistrationIfNeeded();
+					sendRegistrationIfNeeded(streamControlAddress);
 					missed = drainWip.addAndGet(-missed);
 					continue;
 				}
 				var batch = Math.min(demand, capacity);
 				if (remoteOutstanding.compareAndSet(outstanding, outstanding + batch)) {
-					sendControlRequest(batch);
+					sendControlRequest(streamControlAddress, batch);
 				}
 				missed = drainWip.addAndGet(-missed);
 			} while (missed != 0);
 		}
 
-		private void sendControlRequest(long requestCount) {
+		private void sendControlRequest(String streamControlAddress, long requestCount) {
 			var addressForInitialRegistration = responseAddressSent.compareAndSet(false, true) ? responseAddress : null;
-			sendControlRequest(addressForInitialRegistration, requestCount);
+			sendControlRequest(streamControlAddress, addressForInitialRegistration, requestCount);
 		}
 
-		private void sendRegistrationIfNeeded() {
+		private void sendRegistrationIfNeeded(String streamControlAddress) {
 			if (responseAddressSent.compareAndSet(false, true)) {
-				sendControlRequest(responseAddress, 0L);
+				sendControlRequest(streamControlAddress, responseAddress, 0L);
 			}
 		}
 
-		private void sendControlRequest(String responseAddressForControl, long requestCount) {
-			var streamControlAddress = controlAddress.get();
-			if (streamControlAddress == null || cancelled.get() || terminated.get()) {
-				return;
-			}
+		private void sendControlRequest(String streamControlAddress, String responseAddressForControl, long requestCount) {
 			var control = new ServiceStreamControl(responseAddressForControl, requestCount, false);
 			vertx.eventBus()
 				.<Boolean>request(streamControlAddress, control, deliveryOptions)
 				.subscribe(ignored -> {
-				}, err -> terminateWithError(mapReplyException(err), true));
+				}, err -> failDemand(mapReplyException(err)));
+		}
+
+		/**
+		 * Fails the stream behind the messages the response consumer has already received, by queueing the failure on
+		 * it: the service closes the control consumer soon after sending its terminal, so a demand can fail while that
+		 * terminal and the last items still wait for a slow subscriber, and they must win.
+		 */
+		private void failDemand(Throwable err) {
+			if (demandFailure.compareAndSet(null, err)) {
+				demandFailureQueued.set(true);
+				var options = new DeliveryOptions().setLocalOnly(true).addHeader(DEMAND_FAILURE_HEADER, "true");
+				vertx.eventBus().send(responseAddress, null, options);
+			}
 		}
 
 		private void settleCancellation() {
@@ -502,9 +561,42 @@ public class ServiceClient<T> {
 				return;
 			}
 			var control = new ServiceStreamControl(null, 0L, true);
+			// The answer comes on the canceller's context: go behind the messages still on their way to the consumer's
 			vertx.eventBus().<Boolean>request(streamControlAddress, control, deliveryOptions)
-				.subscribe(ignored -> unregisterResponseConsumer(),
-					ignored -> unregisterResponseConsumer());
+				.subscribe(ignored -> context.runOnContext(unused -> unregisterBehindDelivery()),
+					ignored -> context.runOnContext(unused -> unregisterBehindDelivery()));
+		}
+
+		private void unregisterBehindDelivery() {
+			if (delivering) {
+				// A suspended onNext lets this task overtake the messages queued behind that delivery
+				unregisterAfterDelivery = true;
+			} else {
+				unregisterResponseConsumer();
+			}
+		}
+
+		/**
+		 * Terminates from a thread that may not be the response consumer's, where onNext may be running: the error is
+		 * signalled on that context, serialized with onNext like the clock's timeouts.
+		 */
+		private void terminateFromOutside(Throwable err) {
+			var currentContext = context;
+			if (currentContext == null) {
+				// Not open yet: nothing can be delivered concurrently
+				terminateWithError(err, true);
+			} else {
+				currentContext.runOnContext(ignored -> {
+					if (delivering) {
+						// Keep the first error, as terminateWithError would
+						if (deferredError == null) {
+							deferredError = err;
+						}
+					} else {
+						terminateWithError(err, true);
+					}
+				});
+			}
 		}
 
 		private void terminateWithError(Throwable err, boolean cancelRemote) {
@@ -524,6 +616,10 @@ public class ServiceClient<T> {
 		}
 
 		private void unregisterResponseConsumer() {
+			if (demandFailureQueued.get()) {
+				// Unregistering would discard the queued failure with a warning, so its delivery unregisters instead
+				return;
+			}
 			var consumer = responseConsumer;
 			if (consumer != null && consumer.isRegistered()) {
 				consumer.unregister().subscribe(() -> {
