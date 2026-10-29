@@ -1,9 +1,9 @@
 module vertx.rpc.services {
-	requires io.reactivex.rxjava3;
-	requires io.vertx.core;
+	requires transitive io.reactivex.rxjava3;
+	requires transitive io.vertx.core;
+	requires transitive vertx.rx.java3;
 	requires com.fasterxml.jackson.databind;
-	requires org.jetbrains.annotations;
 	requires org.reactivestreams;
-	requires vertx.rx.java3;
+	requires static org.jetbrains.annotations;
 	exports it.cavallium.vertx.rpcservice;
 }
