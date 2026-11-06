@@ -6,7 +6,7 @@ With this simple library, you can implement very complex and performant async RP
 
 ## Overview
 
-- Stack: Java 21, Vert.x 5, RxJava 3, Maven
+- Stack: Java 27, Vert.x 5, RxJava 3, Maven
 - Module type: Library (JAR, Java module `vertx.rpc.services`)
 - Transport: Vert.x Event Bus (local or cluster; `localOnly` supported)
 - Programming model: Annotated interfaces + RxJava return types (`Single<T>`, `Maybe<T>`, `Completable`, `Flowable<T>`)
@@ -22,7 +22,7 @@ What this library generates for you at runtime:
 
 ## Requirements
 
-- JDK 21+
+- JDK 27+
 - Apache Maven 3.9+
 
 ## Installation
