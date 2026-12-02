@@ -35,7 +35,7 @@ Maven coordinates:
 <dependency>
   <groupId>it.cavallium</groupId>
   <artifactId>vertx-rpc-services</artifactId>
-  <version>1.0.45</version>
+  <version>1.0.46</version>
 </dependency>
 ```
 
